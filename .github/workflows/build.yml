@@ -1,0 +1,44 @@
+name: build-packages
+# Heavy: compiles the linux-asahi-sep kernel and the plumtouch package on an
+# arm64 runner, inside an Arch Linux ARM container. Manual trigger only — the
+# kernel build takes a long time and a lot of resources.
+#
+# NOTE: this is a best-effort recipe. It has NOT been run by the author; treat
+# the first green run as the real validation. It needs an arm64 runner
+# (ubuntu-24.04-arm — available for public repos; a private repo may need a
+# paid plan or a self-hosted arm64 runner). See docs/BUILDING.md.
+on:
+  workflow_dispatch:
+
+jobs:
+  kernel:
+    runs-on: ubuntu-24.04-arm
+    container:
+      image: menci/archlinuxarm:base-devel
+    timeout-minutes: 350
+    steps:
+      - name: Install build dependencies
+        run: |
+          pacman-key --init || true
+          pacman -Syu --noconfirm --needed base-devel bc dtc kmod libelf pahole \
+            cpio perl rustup rust-bindgen tar xz xmlto python git
+          rustup default stable || true
+      - uses: actions/checkout@v4
+      - name: Build linux-asahi-sep
+        run: |
+          useradd -m builder
+          cp -r kernel /home/builder/kernel
+          chown -R builder:builder /home/builder/kernel
+          sudo -u builder bash -lc 'cd ~/kernel && makepkg -s --noconfirm --skipchecksums'
+      - name: Build plumtouch (userspace tools)
+        run: |
+          cp -r userspace /home/builder/userspace
+          chown -R builder:builder /home/builder/userspace
+          sudo -u builder bash -lc 'cd ~/userspace && makepkg -s --noconfirm --skipchecksums'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages
+          path: |
+            /home/builder/kernel/*.pkg.tar.*
+            /home/builder/userspace/*.pkg.tar.*
+          if-no-files-found: error
