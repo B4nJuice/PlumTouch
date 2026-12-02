@@ -55,7 +55,12 @@ jobs:
             export PATH=/usr/lib/ccache/bin:$PATH
             export CCACHE_DIR=/cache/ccache CCACHE_MAXSIZE=5G
             export SRCDEST=/cache/src
+            mkdir -p "$SRCDEST"
             ccache -z >/dev/null 2>&1 || true
+            # Pre-fetch the kernel tarball with retries (guards against GitHub 429).
+            tb="$SRCDEST/asahi-7.2.15-2.tar.gz"
+            [ -s "$tb" ] || curl -fL --retry 8 --retry-all-errors --retry-delay 15 \
+              -o "$tb" https://github.com/AsahiLinux/linux/archive/asahi-7.2.15-2.tar.gz
             cd ~/kernel && makepkg -s --noconfirm --skipchecksums
             rc=$?; echo "=== ccache stats ==="; ccache -s || true; exit $rc'
       - name: Build plumtouch (userspace tools)

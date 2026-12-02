@@ -46,6 +46,12 @@ jobs:
           chown -R builder:builder /home/builder/kernel /home/builder/userspace
           sudo -u builder bash -lc '
             export PATH=/usr/lib/ccache/bin:$PATH CCACHE_DIR=/cache/ccache CCACHE_MAXSIZE=5G SRCDEST=/cache/src
+            mkdir -p "$SRCDEST"
+            # Pre-fetch the kernel tarball with retries so a transient GitHub 429
+            # does not fail the build; makepkg then reuses it from SRCDEST.
+            tb="$SRCDEST/asahi-7.2.15-2.tar.gz"
+            [ -s "$tb" ] || curl -fL --retry 8 --retry-all-errors --retry-delay 15 \
+              -o "$tb" https://github.com/AsahiLinux/linux/archive/asahi-7.2.15-2.tar.gz
             cd ~/kernel && makepkg -s --noconfirm --skipchecksums
             cd ~/userspace && makepkg -s --noconfirm --skipchecksums'
           mkdir -p "$GITHUB_WORKSPACE/dist"
