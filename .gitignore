@@ -1,0 +1,13 @@
+# never commit disk images or gigalocker manifests (machine-identifying)
+*.img
+*.img.*
+pre.json
+post.json
+T0-*.json
+T1-*.json
+# build output
+*.pkg.tar.*
+src/
+pkg/
+*.log
+__pycache__/
