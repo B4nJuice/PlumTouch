@@ -1,0 +1,8 @@
+# SEP / Touch ID config fragment, merged over the stock linux-asahi config.
+# The SEP driver is a MODULE on purpose, so installing the kernel loads nothing.
+CONFIG_TRUSTED_KEYS=y
+CONFIG_APPLE_SEP=m
+CONFIG_RUST_APPLE_MAILBOX=y
+CONFIG_RUST_APPLE_RTKIT=y
+CONFIG_SPI_APPLE=y
+CONFIG_HW_RANDOM=y

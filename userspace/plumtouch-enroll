@@ -1,0 +1,97 @@
+#!/bin/sh
+# plumtouch-enroll — enrol an ADDITIONAL fingerprint, monitored (M1 / J313).
+#
+# PlumTouch owns creating and storing fingerprints. `plumtouch-setup` does the
+# first-ever enrolment (it also creates Linux's SEP identity — the one-time
+# keybag-create window). Use THIS to add more fingers once the driver is up.
+#
+# Enrolling writes to the Secure Enclave, which touches storage shared with
+# macOS. This script never writes to the partition: it images the shared
+# gigalocker READ-ONLY before and after and shows exactly which SEP records
+# changed — the same hardened-level-1 safety as plumtouch-setup.
+#
+# Usage:  plumtouch-enroll [finger]     (default: right-index-finger)
+set -eu
+
+FINGER="${1:-right-index-finger}"
+LIB=/usr/lib/plumtouch
+STATE="${PLUMTOUCH_STATE:-/var/lib/plumtouch}"
+PART=/dev/disk/by-partlabel/iBootSystemContainer
+PLUMTOUCH_SETUP=/usr/bin/plumtouch-setup
+PY=python3
+USER_NAME="${SUDO_USER:-$(id -un)}"
+
+die() { echo "plumtouch-enroll: $*" >&2; exit 1; }
+[ "$(id -u)" = 0 ] || die "run as root (sudo plumtouch-enroll)"
+
+# If the driver is not attached yet, the first attach creates the SEP identity
+# (keybag-create window). That riskier first run belongs to plumtouch-setup.
+if ! grep -qw '^apple_sep' /proc/modules 2>/dev/null; then
+  if [ -x "$PLUMTOUCH_SETUP" ]; then
+    echo "The SEP driver is not loaded yet. Run the first-time setup instead:"
+    echo "    sudo plumtouch-setup"
+    echo "then come back to 'plumtouch-enroll <finger>' for extra fingers."
+    exit 1
+  fi
+  die "apple_sep not loaded and plumtouch-setup not found"
+fi
+
+[ -e "$PART" ] || die "$PART not found (is this the internal M1 disk?)"
+for t in gl_snapshot.py gl_diff.py apfs_gl_locate.py; do
+  [ -r "$LIB/$t" ] || die "missing tool $LIB/$t (reinstall the package)"
+done
+command -v fprintd-enroll >/dev/null 2>&1 || die "fprintd-enroll not found (install fprintd)"
+mkdir -p "$STATE"
+
+image() {  # $1 = label -> echoes the image path
+  img="$STATE/gl-$1-$(date +%Y%m%d-%H%M%S).img"
+  dd if="$PART" of="$img" bs=4M status=none
+  chmod 600 "$img"
+  echo "$img"
+}
+
+echo "== Step 1/5: read-only image of the shared gigalocker (before) =="
+PRE_IMG=$(image before)
+"$PY" -I "$LIB/apfs_gl_locate.py" "$PRE_IMG" --expect-block 1236 \
+  || die "APFS layout check failed on the before-image; stopping before any change"
+"$PY" -I "$LIB/gl_snapshot.py" "$PRE_IMG" -o "$STATE/pre.json"
+echo "   before-image: $PRE_IMG"
+
+cat <<WARN
+
+== Step 2/5: your explicit consent ==
+Enrolling '$FINGER' makes the Secure Enclave write a session record to storage
+shared with macOS. The guard (xart_guard=1) refuses any rewrite of a pre-Linux
+record. This cannot be undone by restoring an image. Proceed on AC power only.
+WARN
+printf 'Type exactly  I CONSENT  to continue: '
+read -r reply
+[ "$reply" = "I CONSENT" ] || die "not confirmed; nothing was changed"
+
+echo "== Step 3/5: enrol $FINGER for $USER_NAME =="
+i=0; while [ ! -c /dev/sep-bio ] && [ $i -lt 60 ]; do sleep 0.5; i=$((i+1)); done
+[ -c /dev/sep-bio ] || die "/dev/sep-bio did not appear; check dmesg and 'aurora-sep status'"
+fprintd-enroll -f "$FINGER" "$USER_NAME" || die "enrolment failed; see dmesg"
+
+echo "== Step 4/5: read-only image of the gigalocker (after) =="
+POST_IMG=$(image after)
+"$PY" -I "$LIB/apfs_gl_locate.py" "$POST_IMG" --expect-block 1236 \
+  || echo "WARNING: APFS layout check flagged the after-image; review below"
+"$PY" -I "$LIB/gl_snapshot.py" "$POST_IMG" -o "$STATE/post.json"
+
+echo "== Step 5/5: what changed in macOS-shared storage =="
+set +e
+"$PY" -I "$LIB/gl_diff.py" "$STATE/pre.json" "$STATE/post.json"
+rc=$?
+set -e
+echo
+case $rc in
+  0) echo "OK: only records Linux owns changed. No pre-existing record was touched." ;;
+  1) echo "REVIEW: a pre-existing record changed. Adding a finger should not rewrite"
+     echo "        a pre-Linux record on a warm driver — inspect the diff above and,"
+     echo "        if unsure, boot macOS and verify Touch ID + keychain before trusting." ;;
+  *) echo "STOP: unexpected gigalocker change (exit $rc). Do NOT rely on this; report it." ;;
+esac
+echo
+echo "before-image kept at: $PRE_IMG  (for diffing only — never restore it)"
+echo "Lists/removal: fprintd-list / fprintd-delete. Lock screen: see WayTouch."

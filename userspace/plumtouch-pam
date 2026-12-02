@@ -1,0 +1,49 @@
+#!/bin/sh
+# plumtouch-pam — enable/disable Touch ID (fprintd) for sudo, login and hyprlock,
+# reversibly, with the PASSWORD ALWAYS KEPT as a fallback.
+#
+# It inserts a single marked line at the top of each PAM auth stack:
+#   auth  sufficient  pam_fprintd.so  # PLUMTOUCH
+# "sufficient" means: a fingerprint succeeds OR you fall through to the password.
+# --disable removes exactly that line. It never removes pam_unix.
+set -eu
+
+MARK='# PLUMTOUCH'
+LINE="auth       sufficient   pam_fprintd.so   $MARK"
+# greetd uses its own PAM service file name; adjust the list to your setup.
+FILES="/etc/pam.d/sudo /etc/pam.d/system-local-login /etc/pam.d/hyprlock /etc/pam.d/greetd"
+
+die() { echo "plumtouch-pam: $*" >&2; exit 1; }
+[ "$(id -u)" = 0 ] || die "run as root"
+
+case "${1:-}" in
+  --enable)
+    command -v fprintd-enroll >/dev/null || die "fprintd not installed"
+    for f in $FILES; do
+      [ -e "$f" ] || { echo "skip $f (absent)"; continue; }
+      if grep -q "$MARK" "$f"; then echo "already enabled in $f"; continue; fi
+      # Back up once, then prepend the marked line.
+      cp -n "$f" "$f.plumtouch-bak"
+      printf '%s\n%s' "$LINE" "$(cat "$f")" > "$f.tmp" && mv "$f.tmp" "$f"
+      echo "enabled in $f (backup: $f.plumtouch-bak)"
+    done
+    echo "Touch ID offered where present; your password still works everywhere."
+    ;;
+  --disable)
+    for f in $FILES; do
+      [ -e "$f" ] || continue
+      if grep -q "$MARK" "$f"; then
+        grep -v "$MARK" "$f" > "$f.tmp" && mv "$f.tmp" "$f"
+        echo "disabled in $f"
+      fi
+    done
+    ;;
+  --status)
+    for f in $FILES; do
+      [ -e "$f" ] && { grep -q "$MARK" "$f" && echo "ENABLED  $f" || echo "off      $f"; }
+    done
+    ;;
+  *)
+    echo "usage: plumtouch-pam --enable | --disable | --status" >&2
+    exit 2 ;;
+esac

@@ -1,0 +1,35 @@
+# plumtouch — monitored Touch ID setup + PAM glue for the M1 (J313).
+#
+# This package is the SAFETY layer on top of the aurora-silicon SEP userspace.
+# It ships the read-only gigalocker monitoring tools, the guided enrolment
+# wrapper (plumtouch-setup) and the reversible PAM helper (plumtouch-pam).
+#
+# It depends on the aurora userspace stack (libfprint with the aurora driver,
+# fprintd, aurora-sep tools) for the actual fingerprint pipeline. Those come
+# from aurora-silicon/alarm-aurora; see the repo README for how to get them.
+
+pkgname=plumtouch
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Monitored Touch ID setup and PAM glue for the Apple M1 (J313), with read-only xART verification"
+arch=('any')
+url="https://github.com/B4nJuice/PlumTouch"
+license=('GPL-2.0-only')
+depends=('python' 'coreutils' 'kmod' 'util-linux'
+         # from aurora-silicon/alarm-aurora:
+         'fprintd' 'libfprint')
+optdepends=('linux-asahi-sep: the kernel with the apple_sep Touch ID driver'
+            'pam: Touch ID for sudo/login/hyprlock via plumtouch-pam')
+# tools are verified read-only utilities kept beside this PKGBUILD by the repo
+source=('plumtouch-setup' 'plumtouch-enroll' 'plumtouch-pam'
+        'gl_scan.py' 'gl_snapshot.py' 'gl_diff.py' 'apfs_gl_locate.py')
+sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
+
+package() {
+  install -Dm755 plumtouch-setup  "$pkgdir/usr/bin/plumtouch-setup"
+  install -Dm755 plumtouch-enroll "$pkgdir/usr/bin/plumtouch-enroll"
+  install -Dm755 plumtouch-pam    "$pkgdir/usr/bin/plumtouch-pam"
+  for t in gl_scan.py gl_snapshot.py gl_diff.py apfs_gl_locate.py; do
+    install -Dm755 "$t" "$pkgdir/usr/lib/plumtouch/$t"
+  done
+}
