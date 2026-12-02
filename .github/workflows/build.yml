@@ -21,16 +21,15 @@ jobs:
           # this container; disable it so database sync and installs work.
           sed -i '/^\[options\]/a DisableSandbox' /etc/pacman.conf
           pacman-key --init || true
+          # Use the distro Rust (matches AsahiLinux's own linux-asahi build) rather
+          # than rustup's latest stable, which can be too new for this kernel.
           pacman -Syu --noconfirm --needed --disable-sandbox \
-            base-devel sudo bc dtc kmod libelf pahole cpio perl rustup \
+            base-devel sudo bc dtc kmod libelf pahole cpio perl rust rust-src \
             rust-bindgen clang llvm lld tar xz xmlto python git
           # makepkg refuses to run as root: make an unprivileged builder with
           # passwordless pacman (makepkg -s installs the listed makedepends).
           useradd -m builder || true
           echo 'builder ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/builder
-          # The kernel's Rust build needs a toolchain with the rust-src component.
-          rustup default stable
-          rustup component add rust-src
       - uses: actions/checkout@v4
       - name: Build linux-asahi-sep
         run: |

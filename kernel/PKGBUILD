@@ -31,7 +31,7 @@ license=('GPL2')
 _m1n1_version=1.9.9
 
 makedepends=(
-  base-devel bc dtc kmod libelf pahole cpio perl rustup rust-bindgen tar xz xmlto python git
+  base-devel bc dtc kmod libelf pahole cpio perl rust rust-src rust-bindgen tar xz xmlto python git
 )
 options=('!strip')
 source=(
@@ -39,6 +39,7 @@ source=(
   "base-config::https://raw.githubusercontent.com/AsahiLinux/PKGBUILDs/${_configcommit}/linux-asahi/config"
   config.sep
   apple-sep.conf
+  0100-tools-add-128-bit-integer-types.patch
   0001-trusted-keys-runtime-source-registration.patch
   0002-spi-apple-mesa-hw-cs-timing-and-irq-fifo.patch
   0003-arm64-dts-apple-t8103-j313-mesa-spi2.patch
@@ -51,6 +52,7 @@ source=(
 sha256sums=('SKIP' 'SKIP'
             'SKIP'   # config.sep
             'SKIP'   # apple-sep.conf
+            'SKIP'   # 0100-tools-add-128-bit-integer-types.patch
             'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
 
 export KBUILD_BUILD_HOST=github-ci
