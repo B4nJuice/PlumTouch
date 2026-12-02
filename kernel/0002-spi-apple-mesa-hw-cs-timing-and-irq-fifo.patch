@@ -1,0 +1,584 @@
+From 789fa8255b22a90422227dc12c40378cb7740cbf Mon Sep 17 00:00:00 2001
+From: paid4j <347674311+paid4j@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 17:22:35 -0600
+Subject: [PATCH] spi: apple: add Mesa-scoped hardware CS delays and interrupt
+ FIFO path
+
+Add native chip-select setup/hold delay programming and an interrupt-driven
+FIFO transfer path scoped to the Apple Mesa fingerprint sensor, keeping
+existing SPI3 keyboard/trackpad/actuator transfer behavior unchanged.
+
+Ported from aurora-silicon/linux onto AsahiLinux/linux 7.2.15.
+Tested on Apple M1 MacBook Air (J313) with SPI2 Mesa + SPI3 HID active.
+---
+ drivers/spi/spi-apple.c | 416 +++++++++++++++++++++++++++++++---------
+ 1 file changed, 323 insertions(+), 93 deletions(-)
+
+diff --git a/drivers/spi/spi-apple.c b/drivers/spi/spi-apple.c
+index 61eefb0..52ffc6e 100644
+--- a/drivers/spi/spi-apple.c
++++ b/drivers/spi/spi-apple.c
+@@ -16,6 +16,7 @@
+ #include <linux/platform_device.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/spi/spi.h>
++#include <linux/spinlock.h>
+ 
+ #define APPLE_SPI_CTRL			0x000
+ #define APPLE_SPI_CTRL_RUN		BIT(0)
+@@ -99,12 +100,31 @@
+ 
+ #define APPLE_SPI_DELAY_PRE		0x160
+ #define APPLE_SPI_DELAY_POST		0x168
++#define APPLE_SPI_DELAY_POST_CYCLES	0x194
+ #define APPLE_SPI_DELAY_ENABLE		BIT(0)
+ #define APPLE_SPI_DELAY_NO_INTERBYTE	BIT(1)
+ #define APPLE_SPI_DELAY_SET_SCK		BIT(4)
++#define APPLE_SPI_DELAY_SET_CS		BIT(5)
+ #define APPLE_SPI_DELAY_SET_MOSI	BIT(6)
+ #define APPLE_SPI_DELAY_SCK_VAL		BIT(8)
++#define APPLE_SPI_DELAY_CS_VAL		BIT(10)
++#define APPLE_SPI_DELAY_PRE_ARM		BIT(11)
+ #define APPLE_SPI_DELAY_MOSI_VAL	BIT(12)
++#define APPLE_SPI_DELAY_CYCLES		GENMASK(31, 16)
++
++/*
++ * Hardware CS delays: the pre-delay asserts the active-low CS and the
++ * post-delay releases it.  Bit 11 is undocumented and named for its observed
++ * role only.
++ */
++#define APPLE_SPI_DELAY_PRE_FLAGS	(APPLE_SPI_DELAY_PRE_ARM | \
++					 APPLE_SPI_DELAY_SET_CS | \
++					 APPLE_SPI_DELAY_NO_INTERBYTE | \
++					 APPLE_SPI_DELAY_ENABLE)
++#define APPLE_SPI_DELAY_POST_FLAGS	(APPLE_SPI_DELAY_CS_VAL | \
++					 APPLE_SPI_DELAY_SET_CS | \
++					 APPLE_SPI_DELAY_NO_INTERBYTE | \
++					 APPLE_SPI_DELAY_ENABLE)
+ 
+ #define APPLE_SPI_FIFO_DEPTH		16
+ 
+@@ -124,6 +144,21 @@ struct apple_spi {
+ 	void __iomem      *regs;        /* MMIO register address */
+ 	struct clk        *clk;         /* bus clock */
+ 	struct completion done;         /* wake-up from interrupt */
++	int               irq;
++
++	/*
++	 * An interrupt-driven transfer in flight. The interrupt handler moves
++	 * the data, so a refill does not wait for this thread to be scheduled.
++	 */
++	spinlock_t        lock;         /* protects the state below and IE */
++	bool              active;
++	bool              threaded_tx; /* transmit-only fallback */
++	const void        *tx_ptr;
++	void              *rx_ptr;
++	u32               remaining_tx;
++	u32               remaining_rx;
++	u32               xfer_flags;   /* completions still awaited */
++	unsigned int      bytes_per_word;
+ };
+ 
+ static inline void reg_write(struct apple_spi *spi, int offset, u32 value)
+@@ -168,6 +203,94 @@ static void apple_spi_init(struct apple_spi *spi)
+ 	/* Disable delays */
+ 	reg_write(spi, APPLE_SPI_DELAY_PRE, 0);
+ 	reg_write(spi, APPLE_SPI_DELAY_POST, 0);
++	reg_write(spi, APPLE_SPI_DELAY_POST_CYCLES, 0);
++}
++
++static void apple_spi_set_cs(struct spi_device *device, bool is_high)
++{
++	struct apple_spi *spi = spi_controller_get_devdata(device->controller);
++
++	reg_mask(spi, APPLE_SPI_PIN, APPLE_SPI_PIN_CS, is_high ? APPLE_SPI_PIN_CS : 0);
++}
++
++static int apple_spi_delay_cycles(struct apple_spi *spi, struct spi_delay *delay,
++				  u32 *cycles)
++{
++	u64 value;
++	int ns;
++
++	ns = spi_delay_to_ns(delay, NULL);
++	if (ns < 0)
++		return ns;
++
++	value = DIV_ROUND_UP_ULL((u64)clk_get_rate(spi->clk) * ns,
++				  1000000000ULL);
++	if (value > FIELD_MAX(APPLE_SPI_DELAY_CYCLES))
++		return -ERANGE;
++
++	*cycles = value;
++	return 0;
++}
++
++static int apple_spi_cs_timing_cycles(struct apple_spi *spi,
++				      struct spi_device *device,
++				      u32 *setup_cycles, u32 *hold_cycles)
++{
++	int ret;
++
++	/* This controller path has no hardware representation for inactive time. */
++	if (device->cs_inactive.value)
++		return -EOPNOTSUPP;
++
++	ret = apple_spi_delay_cycles(spi, &device->cs_setup, setup_cycles);
++	if (ret)
++		return ret;
++	return apple_spi_delay_cycles(spi, &device->cs_hold, hold_cycles);
++}
++
++static void apple_spi_write_cs_timing(struct apple_spi *spi, u32 setup_cycles,
++				      u32 hold_cycles)
++{
++	if (!setup_cycles && !hold_cycles) {
++		reg_mask(spi, APPLE_SPI_SHIFTCFG,
++			 APPLE_SPI_SHIFTCFG_OVERRIDE_CS, 0);
++		reg_write(spi, APPLE_SPI_DELAY_PRE, 0);
++		reg_write(spi, APPLE_SPI_DELAY_POST, 0);
++		reg_write(spi, APPLE_SPI_DELAY_POST_CYCLES, 0);
++		return;
++	}
++
++	reg_write(spi, APPLE_SPI_DELAY_PRE,
++		  FIELD_PREP(APPLE_SPI_DELAY_CYCLES, setup_cycles) |
++		  APPLE_SPI_DELAY_PRE_FLAGS);
++	reg_write(spi, APPLE_SPI_DELAY_POST_CYCLES, hold_cycles);
++	reg_write(spi, APPLE_SPI_DELAY_POST,
++		  FIELD_PREP(APPLE_SPI_DELAY_CYCLES, hold_cycles) |
++		  APPLE_SPI_DELAY_POST_FLAGS);
++	reg_mask(spi, APPLE_SPI_SHIFTCFG, 0,
++		 APPLE_SPI_SHIFTCFG_OVERRIDE_CS);
++}
++
++/*
++ * Only validate the delays here. The registers are programmed for each
++ * message in apple_spi_prepare_message(): their contents are lost when
++ * runtime PM gates the controller's power domain between messages, and
++ * they are shared by all devices on the bus.
++ */
++static int apple_spi_set_cs_timing(struct spi_device *device)
++{
++	struct apple_spi *spi = spi_controller_get_devdata(device->controller);
++	u32 setup_cycles, hold_cycles;
++	int ret;
++
++	ret = apple_spi_cs_timing_cycles(spi, device, &setup_cycles,
++					 &hold_cycles);
++	if (ret)
++		return ret;
++
++	dev_dbg(&device->dev, "hardware CS setup=%u hold=%u cycles\n",
++		setup_cycles, hold_cycles);
++	return 0;
+ }
+ 
+ static int apple_spi_prepare_message(struct spi_controller *ctlr, struct spi_message *msg)
+@@ -183,14 +306,18 @@ static int apple_spi_prepare_message(struct spi_controller *ctlr, struct spi_mes
+ 	reg_mask(spi, APPLE_SPI_CFG,
+ 		 APPLE_SPI_CFG_CPHA | APPLE_SPI_CFG_CPOL | APPLE_SPI_CFG_LSB_FIRST, cfg);
+ 
+-	return 0;
+-}
++	if (ctlr->set_cs_timing) {
++		u32 setup_cycles, hold_cycles;
++		int ret;
+ 
+-static void apple_spi_set_cs(struct spi_device *device, bool is_high)
+-{
+-	struct apple_spi *spi = spi_controller_get_devdata(device->controller);
++		ret = apple_spi_cs_timing_cycles(spi, device, &setup_cycles,
++						 &hold_cycles);
++		if (ret)
++			return ret;
++		apple_spi_write_cs_timing(spi, setup_cycles, hold_cycles);
++	}
+ 
+-	reg_mask(spi, APPLE_SPI_PIN, APPLE_SPI_PIN_CS, is_high ? APPLE_SPI_PIN_CS : 0);
++	return 0;
+ }
+ 
+ static bool apple_spi_prep_transfer(struct apple_spi *spi, struct spi_transfer *t)
+@@ -199,7 +326,10 @@ static bool apple_spi_prep_transfer(struct apple_spi *spi, struct spi_transfer *
+ 
+ 	/* Calculate and program the clock rate */
+ 	cr = DIV_ROUND_UP(clk_get_rate(spi->clk), t->speed_hz);
+-	reg_write(spi, APPLE_SPI_CLKDIV, min_t(u32, cr, APPLE_SPI_CLKDIV_MAX));
++	cr = min_t(u32, cr, APPLE_SPI_CLKDIV_MAX);
++	cr = max(cr, 1U);
++	reg_write(spi, APPLE_SPI_CLKDIV, cr);
++	t->effective_speed_hz = clk_get_rate(spi->clk) / cr;
+ 
+ 	/* Update bits per word */
+ 	reg_mask(spi, APPLE_SPI_SHIFTCFG, APPLE_SPI_SHIFTCFG_BITS,
+@@ -212,56 +342,22 @@ static bool apple_spi_prep_transfer(struct apple_spi *spi, struct spi_transfer *
+ 	 *    200000 * bits_per_word * fifo_threshold <= hz
+ 	 */
+ 	fifo_threshold = APPLE_SPI_FIFO_DEPTH / 2;
+-	return (200000 * t->bits_per_word * fifo_threshold) <= t->speed_hz;
+-}
+-
+-static irqreturn_t apple_spi_irq(int irq, void *dev_id)
+-{
+-	struct apple_spi *spi = dev_id;
+-	u32 fifo = reg_read(spi, APPLE_SPI_IF_FIFO) & reg_read(spi, APPLE_SPI_IE_FIFO);
+-	u32 xfer = reg_read(spi, APPLE_SPI_IF_XFER) & reg_read(spi, APPLE_SPI_IE_XFER);
+-
+-	if (fifo || xfer) {
+-		/* Disable interrupts until next transfer */
+-		reg_write(spi, APPLE_SPI_IE_XFER, 0);
+-		reg_write(spi, APPLE_SPI_IE_FIFO, 0);
+-		complete(&spi->done);
+-		return IRQ_HANDLED;
+-	}
+-
+-	return IRQ_NONE;
++	return (200000 * t->bits_per_word * fifo_threshold) <= t->effective_speed_hz;
+ }
+ 
+-static int apple_spi_wait(struct apple_spi *spi, u32 fifo_bit, u32 xfer_bit, int poll)
++static int apple_spi_poll(struct apple_spi *spi, u32 fifo_bit, u32 xfer_bit)
+ {
+-	int ret = 0;
+-
+-	if (poll) {
+-		u32 fifo, xfer;
+-		unsigned long timeout = jiffies + APPLE_SPI_TIMEOUT_MS * HZ / 1000;
+-
+-		do {
+-			fifo = reg_read(spi, APPLE_SPI_IF_FIFO);
+-			xfer = reg_read(spi, APPLE_SPI_IF_XFER);
+-			if (time_after(jiffies, timeout)) {
+-				ret = -ETIMEDOUT;
+-				break;
+-			}
+-		} while (!((fifo & fifo_bit) || (xfer & xfer_bit)));
+-	} else {
+-		reinit_completion(&spi->done);
+-		reg_write(spi, APPLE_SPI_IE_XFER, xfer_bit);
+-		reg_write(spi, APPLE_SPI_IE_FIFO, fifo_bit);
+-
+-		if (!wait_for_completion_timeout(&spi->done,
+-						 msecs_to_jiffies(APPLE_SPI_TIMEOUT_MS)))
+-			ret = -ETIMEDOUT;
++	unsigned long timeout = jiffies + APPLE_SPI_TIMEOUT_MS * HZ / 1000;
++	u32 fifo, xfer;
+ 
+-		reg_write(spi, APPLE_SPI_IE_XFER, 0);
+-		reg_write(spi, APPLE_SPI_IE_FIFO, 0);
+-	}
++	do {
++		fifo = reg_read(spi, APPLE_SPI_IF_FIFO);
++		xfer = reg_read(spi, APPLE_SPI_IF_XFER);
++		if (time_after(jiffies, timeout))
++			return -ETIMEDOUT;
++	} while (!((fifo & fifo_bit) || (xfer & xfer_bit)));
+ 
+-	return ret;
++	return 0;
+ }
+ 
+ static void apple_spi_tx(struct apple_spi *spi, const void **tx_ptr, u32 *left,
+@@ -354,17 +450,86 @@ static void apple_spi_rx(struct apple_spi *spi, void **rx_ptr, u32 *left,
+ 	*rx_ptr = ((u8 *)*rx_ptr) + bytes_per_word * read;
+ }
+ 
++static u32 apple_spi_fifo_flags(struct apple_spi *spi)
++{
++	u32 flags = 0;
++
++	if (spi->remaining_tx)
++		flags |= APPLE_SPI_FIFO_TXTHRESH;
++	if (spi->remaining_rx)
++		flags |= APPLE_SPI_FIFO_RXTHRESH;
++	return flags;
++}
++
++/* Moves what the FIFOs allow and notes the halves that completed. */
++static void apple_spi_service(struct apple_spi *spi)
++{
++	spi->xfer_flags &= ~reg_read(spi, APPLE_SPI_IF_XFER);
++	apple_spi_tx(spi, &spi->tx_ptr, &spi->remaining_tx, spi->bytes_per_word);
++	apple_spi_rx(spi, &spi->rx_ptr, &spi->remaining_rx, spi->bytes_per_word);
++}
++
++/*
++ * The FIFOs are refilled and drained here, in the interrupt handler, not by
++ * the waiting thread. The FIFO is 16 words deep and the threshold interrupt
++ * fires with 8 left, so at 8 MHz the refill has about 8 us before the
++ * transmit FIFO runs dry; the controller then stops the clock with chip
++ * select still asserted until it is refilled. A thread woken to refill
++ * waits for the scheduler, which under load takes hundreds of
++ * microseconds, and a Mesa fingerprint sensor drops or misreads a frame
++ * that stalls that long.
++ */
++static irqreturn_t apple_spi_irq(int irq, void *dev_id)
++{
++	struct apple_spi *spi = dev_id;
++	u32 fifo, xfer;
++
++	spin_lock(&spi->lock);
++	fifo = reg_read(spi, APPLE_SPI_IF_FIFO) & reg_read(spi, APPLE_SPI_IE_FIFO);
++	xfer = reg_read(spi, APPLE_SPI_IF_XFER) & reg_read(spi, APPLE_SPI_IE_XFER);
++	if (!fifo && !xfer) {
++		spin_unlock(&spi->lock);
++		return IRQ_NONE;
++	}
++
++	/* Keep the working thread-driven handshake for transmit-only uploads. */
++	if (spi->active && spi->threaded_tx) {
++		reg_write(spi, APPLE_SPI_IE_XFER, 0);
++		reg_write(spi, APPLE_SPI_IE_FIFO, 0);
++		complete(&spi->done);
++		spin_unlock(&spi->lock);
++		return IRQ_HANDLED;
++	}
++
++	if (spi->active)
++		apple_spi_service(spi);
++	reg_write(spi, APPLE_SPI_IF_FIFO,
++		  fifo & (APPLE_SPI_FIFO_TXTHRESH | APPLE_SPI_FIFO_RXTHRESH));
++
++	if (spi->active && spi->xfer_flags) {
++		reg_write(spi, APPLE_SPI_IE_XFER, spi->xfer_flags);
++		reg_write(spi, APPLE_SPI_IE_FIFO, apple_spi_fifo_flags(spi));
++	} else {
++		reg_write(spi, APPLE_SPI_IE_XFER, 0);
++		reg_write(spi, APPLE_SPI_IE_FIFO, 0);
++		if (spi->active) {
++			spi->active = false;
++			complete(&spi->done);
++		}
++	}
++	spin_unlock(&spi->lock);
++
++	return IRQ_HANDLED;
++}
++
+ static int apple_spi_transfer_one(struct spi_controller *ctlr, struct spi_device *device,
+ 				  struct spi_transfer *t)
+ {
+ 	struct apple_spi *spi = spi_controller_get_devdata(ctlr);
+ 	bool poll = apple_spi_prep_transfer(spi, t);
+-	const void *tx_ptr = t->tx_buf;
+-	void *rx_ptr = t->rx_buf;
+ 	unsigned int bytes_per_word;
+-	u32 words, remaining_tx, remaining_rx;
+-	u32 xfer_flags = 0;
+-	u32 fifo_flags;
++	unsigned long flags;
++	u32 words, fifo_flags;
+ 	int retries = 100;
+ 	int ret = 0;
+ 
+@@ -376,8 +541,12 @@ static int apple_spi_transfer_one(struct spi_controller *ctlr, struct spi_device
+ 		bytes_per_word = 1;
+ 
+ 	words = t->len / bytes_per_word;
+-	remaining_tx = tx_ptr ? words : 0;
+-	remaining_rx = rx_ptr ? words : 0;
++	spi->tx_ptr = t->tx_buf;
++	spi->rx_ptr = t->rx_buf;
++	spi->remaining_tx = t->tx_buf ? words : 0;
++	spi->remaining_rx = t->rx_buf ? words : 0;
++	spi->bytes_per_word = bytes_per_word;
++	spi->threaded_tx = t->tx_buf && !t->rx_buf;
+ 
+ 	/* Reset FIFOs */
+ 	reg_write(spi, APPLE_SPI_CTRL, APPLE_SPI_CTRL_RX_RESET | APPLE_SPI_CTRL_TX_RESET);
+@@ -387,61 +556,106 @@ static int apple_spi_transfer_one(struct spi_controller *ctlr, struct spi_device
+ 	reg_write(spi, APPLE_SPI_IF_FIFO, ~0);
+ 
+ 	/* Determine transfer completion flags we wait for */
+-	if (tx_ptr)
+-		xfer_flags |= APPLE_SPI_XFER_TXCOMPLETE;
+-	if (rx_ptr)
+-		xfer_flags |= APPLE_SPI_XFER_RXCOMPLETE;
++	spi->xfer_flags = 0;
++	if (t->tx_buf)
++		spi->xfer_flags |= APPLE_SPI_XFER_TXCOMPLETE;
++	if (t->rx_buf)
++		spi->xfer_flags |= APPLE_SPI_XFER_RXCOMPLETE;
+ 
+ 	/* Set transfer length */
+-	reg_write(spi, APPLE_SPI_TXCNT, remaining_tx);
+-	reg_write(spi, APPLE_SPI_RXCNT, remaining_rx);
++	reg_write(spi, APPLE_SPI_TXCNT, spi->remaining_tx);
++	reg_write(spi, APPLE_SPI_RXCNT, spi->remaining_rx);
+ 
+ 	/* Prime transmit FIFO */
+-	apple_spi_tx(spi, &tx_ptr, &remaining_tx, bytes_per_word);
++	apple_spi_tx(spi, &spi->tx_ptr, &spi->remaining_tx, bytes_per_word);
+ 
+ 	/* Start transfer */
+ 	reg_write(spi, APPLE_SPI_CTRL, APPLE_SPI_CTRL_RUN);
+ 
+ 	/* TX again since a few words get popped off immediately */
+-	apple_spi_tx(spi, &tx_ptr, &remaining_tx, bytes_per_word);
+-
+-	while (xfer_flags) {
+-		fifo_flags = 0;
+-
+-		if (remaining_tx)
+-			fifo_flags |= APPLE_SPI_FIFO_TXTHRESH;
+-		if (remaining_rx)
+-			fifo_flags |= APPLE_SPI_FIFO_RXTHRESH;
+-
+-		/* Wait for anything to happen */
+-		ret = apple_spi_wait(spi, fifo_flags, xfer_flags, poll);
+-		if (ret) {
+-			dev_err(&ctlr->dev, "transfer timed out (remaining %d tx, %d rx)\n",
+-				remaining_tx, remaining_rx);
+-			goto err;
++	apple_spi_tx(spi, &spi->tx_ptr, &spi->remaining_tx, bytes_per_word);
++
++	if (poll) {
++		while (spi->xfer_flags) {
++			/* Wait for anything to happen */
++			ret = apple_spi_poll(spi, apple_spi_fifo_flags(spi),
++					     spi->xfer_flags);
++			if (ret)
++				break;
++
++			/* Transmit and receive everything we can */
++			apple_spi_service(spi);
+ 		}
++	} else if (spi->threaded_tx) {
++		/*
++		 * Transmit-only uploads can lose FIFO progress with the IRQ
++		 * engine. Use the pre-IRQ-engine wake/refill/rearm sequence;
++		 * retain in-handler service for receive and duplex transfers.
++		 */
++		while (spi->xfer_flags) {
++			reinit_completion(&spi->done);
++			spin_lock_irqsave(&spi->lock, flags);
++			spi->active = true;
++			reg_write(spi, APPLE_SPI_IE_XFER, spi->xfer_flags);
++			reg_write(spi, APPLE_SPI_IE_FIFO, apple_spi_fifo_flags(spi));
++			spin_unlock_irqrestore(&spi->lock, flags);
++
++			if (!wait_for_completion_timeout(&spi->done,
++							 msecs_to_jiffies(APPLE_SPI_TIMEOUT_MS)))
++				ret = -ETIMEDOUT;
+ 
+-		/* Stop waiting on transfer halves once they complete */
+-		xfer_flags &= ~reg_read(spi, APPLE_SPI_IF_XFER);
++			spin_lock_irqsave(&spi->lock, flags);
++			spi->active = false;
++			reg_write(spi, APPLE_SPI_IE_XFER, 0);
++			reg_write(spi, APPLE_SPI_IE_FIFO, 0);
++			spin_unlock_irqrestore(&spi->lock, flags);
++			synchronize_irq(spi->irq);
++			if (ret)
++				break;
++			apple_spi_service(spi);
++		}
++	} else {
++		/* Allow for the transfer itself on top of the usual timeout. */
++		unsigned long ms = APPLE_SPI_TIMEOUT_MS +
++			DIV_ROUND_UP_ULL((u64)words * t->bits_per_word * 1000,
++					 max(t->effective_speed_hz, 1U));
+ 
+-		/* Transmit and receive everything we can */
+-		apple_spi_tx(spi, &tx_ptr, &remaining_tx, bytes_per_word);
+-		apple_spi_rx(spi, &rx_ptr, &remaining_rx, bytes_per_word);
++		reinit_completion(&spi->done);
++		spin_lock_irqsave(&spi->lock, flags);
++		spi->active = true;
++		reg_write(spi, APPLE_SPI_IE_XFER, spi->xfer_flags);
++		reg_write(spi, APPLE_SPI_IE_FIFO, apple_spi_fifo_flags(spi));
++		spin_unlock_irqrestore(&spi->lock, flags);
++
++		if (!wait_for_completion_timeout(&spi->done, msecs_to_jiffies(ms))) {
++			spin_lock_irqsave(&spi->lock, flags);
++			spi->active = false;
++			reg_write(spi, APPLE_SPI_IE_XFER, 0);
++			reg_write(spi, APPLE_SPI_IE_FIFO, 0);
++			spin_unlock_irqrestore(&spi->lock, flags);
++			synchronize_irq(spi->irq);
++			ret = -ETIMEDOUT;
++		}
++	}
++	if (ret) {
++		dev_err(&ctlr->dev, "transfer timed out (remaining %d tx, %d rx)\n",
++			spi->remaining_tx, spi->remaining_rx);
++		goto err;
+ 	}
+ 
+ 	/*
+ 	 * Sometimes the transfer completes before the last word is in the RX FIFO.
+ 	 * Normally one retry is all it takes to get the last word out.
+ 	 */
+-	while (remaining_rx && retries--)
+-		apple_spi_rx(spi, &rx_ptr, &remaining_rx, bytes_per_word);
++	while (spi->remaining_rx && retries--)
++		apple_spi_rx(spi, &spi->rx_ptr, &spi->remaining_rx, bytes_per_word);
+ 
+-	if (remaining_tx)
++	if (spi->remaining_tx)
+ 		dev_err(&ctlr->dev, "transfer completed with %d words left to transmit\n",
+-			remaining_tx);
+-	if (remaining_rx)
++			spi->remaining_tx);
++	if (spi->remaining_rx)
+ 		dev_err(&ctlr->dev, "transfer completed with %d words left to receive\n",
+-			remaining_rx);
++			spi->remaining_rx);
+ 
+ err:
+ 	fifo_flags = reg_read(spi, APPLE_SPI_IF_FIFO);
+@@ -459,6 +673,7 @@ static int apple_spi_probe(struct platform_device *pdev)
+ 	struct apple_spi *spi;
+ 	int ret, irq;
+ 	struct spi_controller *ctlr;
++	struct device_node *np;
+ 
+ 	ctlr = devm_spi_alloc_host(&pdev->dev, sizeof(struct apple_spi));
+ 	if (!ctlr)
+@@ -466,6 +681,7 @@ static int apple_spi_probe(struct platform_device *pdev)
+ 
+ 	spi = spi_controller_get_devdata(ctlr);
+ 	init_completion(&spi->done);
++	spin_lock_init(&spi->lock);
+ 
+ 	spi->regs = devm_platform_ioremap_resource(pdev, 0);
+ 	if (IS_ERR(spi->regs))
+@@ -479,6 +695,7 @@ static int apple_spi_probe(struct platform_device *pdev)
+ 	irq = platform_get_irq(pdev, 0);
+ 	if (irq < 0)
+ 		return irq;
++	spi->irq = irq;
+ 
+ 	ret = devm_request_irq(&pdev->dev, irq, apple_spi_irq, 0,
+ 			       dev_name(&pdev->dev), spi);
+@@ -491,6 +708,18 @@ static int apple_spi_probe(struct platform_device *pdev)
+ 	ctlr->bits_per_word_mask = SPI_BPW_RANGE_MASK(1, 32);
+ 	ctlr->prepare_message = apple_spi_prepare_message;
+ 	ctlr->set_cs = apple_spi_set_cs;
++	/*
++	 * Only the Mesa fingerprint sensor's bus uses the hardware CS delays.
++	 * The SPI core stops running software CS delays for every device on a
++	 * controller that provides set_cs_timing, so installing it everywhere
++	 * would move the keyboard, NOR flash and others off their working
++	 * timing, and the keyboard's inactive delay has no hardware form.
++	 */
++	np = of_get_compatible_child(pdev->dev.of_node, "apple,mesa-fingerprint");
++	if (np) {
++		ctlr->set_cs_timing = apple_spi_set_cs_timing;
++		of_node_put(np);
++	}
+ 	ctlr->transfer_one = apple_spi_transfer_one;
+ 	ctlr->use_gpio_descriptors = true;
+ 	ctlr->auto_runtime_pm = true;
+@@ -525,6 +754,7 @@ static struct platform_driver apple_spi_driver = {
+ };
+ module_platform_driver(apple_spi_driver);
+ 
++
+ MODULE_AUTHOR("Hector Martin <marcan@marcan.st>");
+ MODULE_DESCRIPTION("Apple SoC SPI driver");
+ MODULE_LICENSE("GPL");
+-- 
+2.56.1
+

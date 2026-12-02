@@ -1,0 +1,827 @@
+From c1429aee60606592a45ad380a0e25677cddd48cc Mon Sep 17 00:00:00 2001
+From: paid4j <347674311+paid4j@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 17:22:35 -0600
+Subject: [PATCH] soc: apple: sep: enforce xart_guard=1 on T8103 and read ADT
+ apfs-preboot-uuid
+
+Enable xart_guard=1 by default on M1 (T8103 / sepOS 13.5) and extract
+/chosen/apfs-preboot-uuid directly from the in-memory Apple Device Tree:
+
+1. Keep xart_guard=1 active on T8103:
+   Traces with xarm_trace=1 on J313 (sepOS 13.5) show that CREATE_KEYBAG
+   and COPY_KEYBAG (in provision_identity_keybag and
+   resnapshot_identity_keybag) rewrite one shared SKS enclave-state kind-4
+   record while all macOS session records stay untouched. Rather than
+   disabling xart_guard on M1:
+   - Keep keybag_create_window open across CREATE_KEYBAG and the immediate
+     COPY_KEYBAG, bound to the single pre-Linux kind-4 record backed up to
+     /var/lib/aurora-sep-xart-policy-previous.bin (AXGP header + CRC32).
+   - Wrap sks_req_copy_keybag_special in resnapshot_identity_keybag() with
+     keybag_snapshot_window(), allowing rewrites (never deletes, never at
+     xart_guard=2, never any other pre-Linux record) only to that single
+     CRC-verified record.
+
+2. Read-only ADT /chosen/apfs-preboot-uuid fallback:
+   Stock Asahi m1n1 keeps iBoot's ADT in /reserved-memory (label = "adt")
+   without copying /chosen/apfs-preboot-uuid to the Linux FDT. Add adt.rs
+   and adt_shim.c to map that region read-only with memremap(MEMREMAP_WB)
+   and extract /chosen/apfs-preboot-uuid (falling back to boot-uuid).
+
+Tested on Apple M1 MacBook Air (J313, sepOS 13.5, stock m1n1-1.9.9):
+- diag/os_identity=chosen, diag/xart_guard=1, xart_guard_refusals=0
+- Keybag creation, enroll, verify, TemplatesUpdated, delete, password
+  re-arm, suspend/resume, and cold-reboot restore
+- APFS xART inspection confirmed 8/8 macOS session records untouched.
+---
+ drivers/soc/apple/Makefile      |   2 +-
+ drivers/soc/apple/adt.rs        | 218 ++++++++++++++++++++++++++++++++
+ drivers/soc/apple/adt_shim.c    |  55 ++++++++
+ drivers/soc/apple/dt.rs         |   4 +-
+ drivers/soc/apple/profile.rs    |   7 +-
+ drivers/soc/apple/sep.rs        |   3 +-
+ drivers/soc/apple/shim.h        |   5 +
+ drivers/soc/apple/sks.rs        | 184 ++++++++++++++-------------
+ drivers/soc/apple/xart_guard.rs | 135 ++++++++++++++++++--
+ 9 files changed, 504 insertions(+), 109 deletions(-)
+ create mode 100644 drivers/soc/apple/adt.rs
+ create mode 100644 drivers/soc/apple/adt_shim.c
+
+diff --git a/drivers/soc/apple/Makefile b/drivers/soc/apple/Makefile
+index 1e9573f..946a018 100644
+--- a/drivers/soc/apple/Makefile
++++ b/drivers/soc/apple/Makefile
+@@ -27,6 +27,6 @@ obj-$(CONFIG_APPLE_SEP_FV_INTERFACE) += fv_shim.o
+ obj-$(CONFIG_APPLE_SEP) += apple-sep.o
+ apple-sep-y := sep.o hwrng_shim.o store_shim.o bio_shim.o sha_shim.o \
+ 	crypto_shim.o sensor_shim.o p256_shim.o trusted_shim.o work_shim.o \
+-	pm_shim.o diag_shim.o attach_shim.o
++	pm_shim.o diag_shim.o attach_shim.o adt_shim.o
+ 
+ obj-$(CONFIG_APPLE_PMP) += pmp.o
+diff --git a/drivers/soc/apple/adt.rs b/drivers/soc/apple/adt.rs
+new file mode 100644
+index 0000000..0931af7
+--- /dev/null
++++ b/drivers/soc/apple/adt.rs
+@@ -0,0 +1,218 @@
++// SPDX-License-Identifier: GPL-2.0-only OR MIT
++
++//! Fallback reader for `/chosen/apfs-preboot-uuid` from the m1n1-preserved ADT.
++
++const PROP_NAME_BYTES: usize = 32;
++const PROP_HEADER_BYTES: usize = PROP_NAME_BYTES + 4;
++const NODE_HEADER_BYTES: usize = 8;
++const PROP_SIZE_MASK: u32 = 0x7fff_ffff;
++const MAX_DEPTH: usize = 16;
++const MAX_NODES: usize = 4096;
++const MAX_PROPS: usize = 65536;
++
++struct Limits {
++    nodes: usize,
++    props: usize,
++}
++
++fn read_le32(buf: &[u8], off: usize) -> Option<u32> {
++    let slice = buf.get(off..off.checked_add(4)?)?;
++    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
++}
++
++fn cstr_bytes(raw: &[u8]) -> Option<&[u8]> {
++    let nul = raw.iter().position(|&b| b == 0)?;
++    if nul == 0 {
++        return None;
++    }
++    let name = &raw[..nul];
++    if !name.iter().all(|&b| (0x21..=0x7e).contains(&b)) {
++        return None;
++    }
++    Some(name)
++}
++
++fn hex_nibble(b: u8) -> Option<u8> {
++    match b {
++        b'0'..=b'9' => Some(b - b'0'),
++        b'a'..=b'f' => Some(b - b'a' + 10),
++        b'A'..=b'F' => Some(b - b'A' + 10),
++        _ => None,
++    }
++}
++
++fn parse_uuid_ascii(text: &[u8]) -> Option<[u8; 16]> {
++    let s = match text.len() {
++        36 => text,
++        37 if text[36] == 0 => &text[..36],
++        _ => return None,
++    };
++    if s[8] != b'-' || s[13] != b'-' || s[18] != b'-' || s[23] != b'-' {
++        return None;
++    }
++    let mut out = [0u8; 16];
++    let mut out_idx = 0usize;
++    let mut i = 0usize;
++    while i < 36 {
++        if matches!(i, 8 | 13 | 18 | 23) {
++            i += 1;
++            continue;
++        }
++        let hi = hex_nibble(s[i])?;
++        let lo = hex_nibble(s[i + 1])?;
++        out[out_idx] = (hi << 4) | lo;
++        out_idx += 1;
++        i += 2;
++    }
++    Some(out)
++}
++
++pub(crate) fn parse_uuid_prop(val: &[u8]) -> Option<[u8; 16]> {
++    let out = if val.len() == 16 {
++        let mut raw = [0u8; 16];
++        raw.copy_from_slice(val);
++        raw
++    } else {
++        parse_uuid_ascii(val)?
++    };
++    if out.iter().all(|&b| b == 0) {
++        return None;
++    }
++    Some(out)
++}
++
++fn read_node_header(buf: &[u8], off: usize, limits: &mut Limits) -> Option<(usize, usize, usize)> {
++    if limits.nodes >= MAX_NODES {
++        return None;
++    }
++    limits.nodes += 1;
++
++    let nprops = read_le32(buf, off)? as usize;
++    let nchildren = read_le32(buf, off.checked_add(4)?)? as usize;
++    let cur = off.checked_add(NODE_HEADER_BYTES)?;
++
++    let rem = buf.len().checked_sub(cur)?;
++    if nprops > rem / PROP_HEADER_BYTES || nchildren > rem / NODE_HEADER_BYTES {
++        return None;
++    }
++    Some((nprops, nchildren, cur))
++}
++
++fn read_prop<'a>(
++    buf: &'a [u8],
++    cur: usize,
++    limits: &mut Limits,
++) -> Option<(&'a [u8], &'a [u8], usize)> {
++    if limits.props >= MAX_PROPS {
++        return None;
++    }
++    limits.props += 1;
++
++    let name = cstr_bytes(buf.get(cur..cur.checked_add(PROP_NAME_BYTES)?)?)?;
++    // Bit 31 is the ADT template-placeholder flag, not part of the byte length.
++    let size = (read_le32(buf, cur.checked_add(PROP_NAME_BYTES)?)? & PROP_SIZE_MASK) as usize;
++    let vstart = cur.checked_add(PROP_HEADER_BYTES)?;
++    let padded = size.checked_add(3)? & !3usize;
++    if padded > buf.len().checked_sub(vstart)? {
++        return None;
++    }
++    let val = buf.get(vstart..vstart.checked_add(size)?)?;
++    Some((name, val, vstart.checked_add(padded)?))
++}
++
++fn skip_node(buf: &[u8], off: usize, depth: usize, limits: &mut Limits) -> Option<usize> {
++    if depth > MAX_DEPTH {
++        return None;
++    }
++    let (nprops, nchildren, mut cur) = read_node_header(buf, off, limits)?;
++    for _ in 0..nprops {
++        (_, _, cur) = read_prop(buf, cur, limits)?;
++    }
++    for _ in 0..nchildren {
++        cur = skip_node(buf, cur, depth + 1, limits)?;
++    }
++    Some(cur)
++}
++
++fn scan_chosen_node(buf: &[u8], off: usize, limits: &mut Limits) -> Option<(usize, Option<[u8; 16]>)> {
++    let (nprops, nchildren, mut cur) = read_node_header(buf, off, limits)?;
++
++    let mut is_chosen = false;
++    let mut preboot: Option<[u8; 16]> = None;
++    let mut boot_uuid: Option<[u8; 16]> = None;
++
++    for _ in 0..nprops {
++        let (name, val, next) = read_prop(buf, cur, limits)?;
++        if name == b"name" {
++            let trimmed = match val.iter().position(|&b| b == 0) {
++                Some(n) => &val[..n],
++                None => val,
++            };
++            is_chosen = trimmed == b"chosen";
++        } else if name == b"apfs-preboot-uuid" {
++            preboot = parse_uuid_prop(val);
++        } else if name == b"boot-uuid" {
++            boot_uuid = parse_uuid_prop(val);
++        }
++        cur = next;
++    }
++
++    if is_chosen {
++        return Some((cur, preboot.or(boot_uuid)));
++    }
++
++    for _ in 0..nchildren {
++        cur = skip_node(buf, cur, 2, limits)?;
++    }
++    Some((cur, None))
++}
++
++pub(crate) fn extract_preboot_uuid(buf: &[u8]) -> Option<[u8; 16]> {
++    let mut limits = Limits { nodes: 0, props: 0 };
++    let (nprops, nchildren, mut cur) = read_node_header(buf, 0, &mut limits)?;
++
++    for _ in 0..nprops {
++        (_, _, cur) = read_prop(buf, cur, &mut limits)?;
++    }
++    for _ in 0..nchildren {
++        let (next, found) = scan_chosen_node(buf, cur, &mut limits)?;
++        if found.is_some() {
++            return found;
++        }
++        cur = next;
++    }
++    None
++}
++
++#[no_mangle]
++pub(crate) unsafe extern "C" fn sep_adt_extract_preboot_uuid(
++    buf: *const u8,
++    len: usize,
++    out: *mut u8,
++) -> kernel::ffi::c_int {
++    if buf.is_null() || out.is_null() || len == 0 {
++        return 0;
++    }
++    // SAFETY: Caller maps `buf` read-only for `len` bytes and provides 16 writable bytes at `out`.
++    let slice = unsafe { core::slice::from_raw_parts(buf, len) };
++    let Some(uuid) = extract_preboot_uuid(slice) else {
++        return 0;
++    };
++    // SAFETY: `out` points to a valid 16-byte buffer.
++    unsafe { core::ptr::copy_nonoverlapping(uuid.as_ptr(), out, 16) };
++    1
++}
++
++extern "C" {
++    fn sep_adt_read_preboot_uuid(out: *mut u8) -> kernel::ffi::c_int;
++}
++
++pub(crate) fn read_preboot_uuid() -> Option<[u8; 16]> {
++    let mut out = [0u8; 16];
++    // SAFETY: `out` is a valid 16-byte writable buffer.
++    if unsafe { sep_adt_read_preboot_uuid(out.as_mut_ptr()) } != 0 {
++        Some(out)
++    } else {
++        None
++    }
++}
+diff --git a/drivers/soc/apple/adt_shim.c b/drivers/soc/apple/adt_shim.c
+new file mode 100644
+index 0000000..1ff3926
+--- /dev/null
++++ b/drivers/soc/apple/adt_shim.c
+@@ -0,0 +1,55 @@
++// SPDX-License-Identifier: GPL-2.0-only OR MIT
++/*
++ * Read-only mapping of the m1n1-preserved Apple Device Tree (ADT) reserved
++ * memory region (`label = "adt"`) for extracting `/chosen/apfs-preboot-uuid`
++ * when stock Asahi m1n1 did not forward it into Linux FDT `/chosen`.
++ */
++
++#include <linux/io.h>
++#include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/string.h>
++#include <linux/types.h>
++
++#include "shim.h"
++
++#define SEP_ADT_MAX_BYTES	(16 * 1024 * 1024)
++
++int sep_adt_read_preboot_uuid(u8 out[16])
++{
++	struct device_node *rsvd, *child;
++	struct resource res;
++	const char *label;
++	size_t size;
++	void *mapped;
++	int found = 0;
++
++	rsvd = of_find_node_by_path("/reserved-memory");
++	if (!rsvd)
++		return 0;
++
++	for_each_child_of_node(rsvd, child) {
++		if (of_property_read_string(child, "label", &label))
++			continue;
++		if (strcmp(label, "adt") != 0)
++			continue;
++		if (of_address_to_resource(child, 0, &res))
++			continue;
++
++		size = resource_size(&res);
++		if (size == 0 || size > SEP_ADT_MAX_BYTES)
++			continue;
++
++		mapped = memremap(res.start, size, MEMREMAP_WB);
++		if (!mapped)
++			continue;
++
++		found = sep_adt_extract_preboot_uuid(mapped, size, out);
++		memunmap(mapped);
++		of_node_put(child);
++		break;
++	}
++
++	of_node_put(rsvd);
++	return found;
++}
+diff --git a/drivers/soc/apple/dt.rs b/drivers/soc/apple/dt.rs
+index d6f83b5..a94a55f 100644
+--- a/drivers/soc/apple/dt.rs
++++ b/drivers/soc/apple/dt.rs
+@@ -174,7 +174,9 @@ pub(crate) fn preboot_uuid() -> Option<[u8; 16]> {
+         )
+     } != 0
+     {
+-        return None;
++        // Stock Asahi m1n1 preserves the iBoot ADT in /reserved-memory (label = "adt")
++        // without forwarding /chosen/apfs-preboot-uuid into the Linux FDT.
++        return crate::adt::read_preboot_uuid();
+     }
+ 
+     let mut uuid = bindings::uuid_t { b: [0; 16] };
+diff --git a/drivers/soc/apple/profile.rs b/drivers/soc/apple/profile.rs
+index 29e74e2..87a6c10 100644
+--- a/drivers/soc/apple/profile.rs
++++ b/drivers/soc/apple/profile.rs
+@@ -223,9 +223,10 @@ pub(crate) const T8103: PlatformProfile = PlatformProfile {
+     },
+     persistent_enrol: true,
+     nonce_session: false,
+-    // Off: Touch ID setup on a cold-boot SEP rewrites a session record that
+-    // predates Linux, so the guard would only block it.
+-    xart_guard: 0,
++    // Level 1 on M1: keybag_create_window and keybag_snapshot_window pin
++    // rewrites to the single shared SKS kind-4 record while macOS session
++    // records remain protected.
++    xart_guard: 1,
+ };
+ 
+ /// M1 Pro (J316s). The M1 family cold-boots its SEP like T8103, so the boot
+diff --git a/drivers/soc/apple/sep.rs b/drivers/soc/apple/sep.rs
+index 1d5aa7f..b72babf 100644
+--- a/drivers/soc/apple/sep.rs
++++ b/drivers/soc/apple/sep.rs
+@@ -11,6 +11,7 @@ compile_error!("apple_sep requires CONFIG_OF_DYNAMIC: the SEP and DART nodes shi
+ 
+ #[macro_use]
+ mod ratelimit;
++mod adt;
+ mod attach;
+ mod bio;
+ mod catacomb;
+@@ -3693,7 +3694,7 @@ module! {
+         },
+         xart_guard: i8 {
+             default: -1,
+-            description: "-1: the platform's level, 1 on M2 and M3 Macs and 0 on M1 Macs and the MacBook Neo; 0: off; 1: refuse the enclave's writes and deletes of xART session records this Linux install did not create; 2: also refuse writes to the shared root records",
++            description: "-1: the platform's level, 1 on M1 (T8103), M2 and M3 Macs and 0 on M1 Pro/Max and the MacBook Neo; 0: off; 1: refuse the enclave's writes and deletes of xART session records this Linux install did not create; 2: also refuse writes to the shared root records",
+         },
+         os_uuid_hi: u64 {
+             default: 0,
+diff --git a/drivers/soc/apple/shim.h b/drivers/soc/apple/shim.h
+index c6c3cab..e36cae8 100644
+--- a/drivers/soc/apple/shim.h
++++ b/drivers/soc/apple/shim.h
+@@ -316,4 +316,9 @@ void sep_complete_attach_unregister(struct device *dev);
+ void sep_diag_keystore_ended(void);
+ void sep_diag_set_xart(bool writable);
+ 
++/* -- adt_shim.c -------------------------------------------------------- */
++
++int sep_adt_extract_preboot_uuid(const u8 *buf, size_t len, u8 out[16]);
++int sep_adt_read_preboot_uuid(u8 out[16]);
++
+ #endif /* SEP_SHIM_H */
+diff --git a/drivers/soc/apple/sks.rs b/drivers/soc/apple/sks.rs
+index 547780e..1c799a2 100644
+--- a/drivers/soc/apple/sks.rs
++++ b/drivers/soc/apple/sks.rs
+@@ -731,102 +731,104 @@ impl SepData {
+             }
+         };
+         intent.sending();
+-        // The window's host writes and flushes land inside this exchange, so
+-        // it gets the 13.5 key store's longer wait.
+-        let exchanged = crate::xart_guard::keybag_create_window(|| {
+-            self.sks_exchange_patient(
++        // Keep the single-record keybag_create_window open across both
++        // CREATE_KEYBAG and the immediate COPY_KEYBAG: on M1 sepOS 13.5,
++        // COPY_KEYBAG updates the exact same shared enclave state kind-4 record.
++        let Some((handle, bag_uuid, wrapped)) = crate::xart_guard::keybag_create_window(|| {
++            let Some(out) = self.sks_exchange_patient(
+                 request.name,
+                 request.msg,
+                 &request.img,
+                 SKS_TIMEOUT_13_MS,
+                 true,
+-            )
+-        });
+-        let Some(out) = exchanged else {
+-            dev_err_ratelimited!(
+-                self.dev,
+-                "sks: CREATE_KEYBAG exchange did not complete (buffers unregistered, wedged, or OOL write failed)\n"
+-            );
+-            return false;
+-        };
+-        let Some(body) = self.sks_report_response(crate::sks::SKS_CREATE_NAME, &out) else {
+-            dev_err_ratelimited!(
+-                self.dev,
+-                "sks: CREATE_KEYBAG reply carried no parsable body: mailbox status {}, response {} bytes, response_size {}\n",
+-                out.reply.status,
+-                out.response.len(),
+-                out.reply.response_size
+-            );
+-            self.sks_mark_create_refused(slot, out.reply.status);
+-            return false;
+-        };
+-        // 13.5 replies with the struct version and the handle alone; the
+-        // variant-5 reply adds a blob.
+-        let reply_min = match self.profile.key_store {
+-            profile::KeyStore::Sepos13 { .. } => 8,
+-            profile::KeyStore::Variant5 => 12,
+-        };
+-        if out.reply.status != 0 || body.len() < reply_min {
+-            dev_err_ratelimited!(
+-                self.dev,
+-                "sks: CREATE_KEYBAG failed: mailbox {}, body {} bytes\n",
+-                out.reply.status,
+-                body.len()
+-            );
+-            self.sks_mark_create_refused(slot, out.reply.status);
+-            return false;
+-        }
+-        let variant = u32::from_le_bytes(body[0..4].try_into().unwrap());
+-        let raw_handle = i32::from_le_bytes(body[4..8].try_into().unwrap());
+-        let end = match self.profile.key_store {
+-            profile::KeyStore::Sepos13 { .. } => 8,
+-            profile::KeyStore::Variant5 => {
+-                let Some((_fv_data, end)) = image::read_blob(body, 8) else {
+-                    dev_err_ratelimited!(
+-                        self.dev,
+-                        "sks: CREATE_KEYBAG reply has no fv_data blob at offset 8 (body {} bytes)\n",
+-                        body.len()
+-                    );
+-                    return false;
+-                };
+-                end
++            ) else {
++                dev_err_ratelimited!(
++                    self.dev,
++                    "sks: CREATE_KEYBAG exchange did not complete (buffers unregistered, wedged, or OOL write failed)\n"
++                );
++                return None;
++            };
++            let Some(body) = self.sks_report_response(crate::sks::SKS_CREATE_NAME, &out) else {
++                dev_err_ratelimited!(
++                    self.dev,
++                    "sks: CREATE_KEYBAG reply carried no parsable body: mailbox status {}, response {} bytes, response_size {}\n",
++                    out.reply.status,
++                    out.response.len(),
++                    out.reply.response_size
++                );
++                self.sks_mark_create_refused(slot, out.reply.status);
++                return None;
++            };
++            // 13.5 replies with the struct version and the handle alone; the
++            // variant-5 reply adds a blob.
++            let reply_min = match self.profile.key_store {
++                profile::KeyStore::Sepos13 { .. } => 8,
++                profile::KeyStore::Variant5 => 12,
++            };
++            if out.reply.status != 0 || body.len() < reply_min {
++                dev_err_ratelimited!(
++                    self.dev,
++                    "sks: CREATE_KEYBAG failed: mailbox {}, body {} bytes\n",
++                    out.reply.status,
++                    body.len()
++                );
++                self.sks_mark_create_refused(slot, out.reply.status);
++                return None;
+             }
+-        };
+-        if variant != self.profile.keybag_create.variant || raw_handle < 0 || end != body.len()
+-        {
+-            dev_err_ratelimited!(
+-                self.dev,
+-                "sks: invalid CREATE_KEYBAG reply: variant {}, handle {}\n",
+-                variant,
+-                raw_handle
+-            );
+-            return false;
+-        }
+-        let handle = crate::sks::KeyBagHandle::from_create_reply(raw_handle);
+-        // An identity create reads no UUID back: 13.5 names the identity by the
+-        // UUID it was created with, and saving the identity is
+-        // just the copy below, then the unload.
+-        let bag_uuid = match self.profile.key_store {
+-            profile::KeyStore::Sepos13 { .. } => None,
+-            profile::KeyStore::Variant5 => {
+-                let Some(bag_uuid) = self.sks_read_uuid(handle) else {
+-                    dev_err_ratelimited!(self.dev, "sks: could not read the new keybag's UUID back\n");
+-                    return false;
+-                };
+-                Some(bag_uuid)
++            let variant = u32::from_le_bytes(body[0..4].try_into().unwrap());
++            let raw_handle = i32::from_le_bytes(body[4..8].try_into().unwrap());
++            let end = match self.profile.key_store {
++                profile::KeyStore::Sepos13 { .. } => 8,
++                profile::KeyStore::Variant5 => {
++                    let Some((_fv_data, end)) = image::read_blob(body, 8) else {
++                        dev_err_ratelimited!(
++                            self.dev,
++                            "sks: CREATE_KEYBAG reply has no fv_data blob at offset 8 (body {} bytes)\n",
++                            body.len()
++                        );
++                        return None;
++                    };
++                    end
++                }
++            };
++            if variant != self.profile.keybag_create.variant || raw_handle < 0 || end != body.len()
++            {
++                dev_err_ratelimited!(
++                    self.dev,
++                    "sks: invalid CREATE_KEYBAG reply: variant {}, handle {}\n",
++                    variant,
++                    raw_handle
++                );
++                return None;
+             }
+-        };
+-        let Some(out) = self.sks_send(self.sks_req_copy_keybag(handle)) else {
+-            dev_err_ratelimited!(self.dev, "sks: COPY_KEYBAG of the new identity keybag got no reply\n");
+-            return false;
+-        };
+-        let Some(wrapped) = self.wrapped_from_copy_reply(&out, c"new identity keybag") else {
+-            dev_err_ratelimited!(
+-                self.dev,
+-                "sks: COPY_KEYBAG reply unusable: mailbox status {}, response {} bytes\n",
+-                out.reply.status,
+-                out.response.len()
+-            );
++            let handle = crate::sks::KeyBagHandle::from_create_reply(raw_handle);
++            // An identity create reads no UUID back: 13.5 names the identity by
++            // the UUID it was created with; saving it is just the copy below.
++            let bag_uuid = match self.profile.key_store {
++                profile::KeyStore::Sepos13 { .. } => None,
++                profile::KeyStore::Variant5 => {
++                    let Some(bag_uuid) = self.sks_read_uuid(handle) else {
++                        dev_err_ratelimited!(self.dev, "sks: could not read the new keybag's UUID back\n");
++                        return None;
++                    };
++                    Some(bag_uuid)
++                }
++            };
++            let Some(out) = self.sks_send(self.sks_req_copy_keybag(handle)) else {
++                dev_err_ratelimited!(self.dev, "sks: COPY_KEYBAG of the new identity keybag got no reply\n");
++                return None;
++            };
++            let Some(wrapped) = self.wrapped_from_copy_reply(&out, c"new identity keybag") else {
++                dev_err_ratelimited!(
++                    self.dev,
++                    "sks: COPY_KEYBAG reply unusable: mailbox status {}, response {} bytes\n",
++                    out.reply.status,
++                    out.response.len()
++                );
++                return None;
++            };
++            Some((handle, bag_uuid, wrapped))
++        }) else {
+             return false;
+         };
+         let committed = match bag_uuid {
+@@ -1132,7 +1134,9 @@ impl SepData {
+             (material.special, identity)
+         };
+ 
+-        let Some(out) = self.sks_send(self.sks_req_copy_keybag_special(special)) else {
++        let Some(out) = crate::xart_guard::keybag_snapshot_window(|| {
++            self.sks_send(self.sks_req_copy_keybag_special(special))
++        }) else {
+             return false;
+         };
+         let Some(wrapped) = self.wrapped_from_copy_reply(&out, c"the designated identity bag")
+diff --git a/drivers/soc/apple/xart_guard.rs b/drivers/soc/apple/xart_guard.rs
+index f5e9b94..865b034 100644
+--- a/drivers/soc/apple/xart_guard.rs
++++ b/drivers/soc/apple/xart_guard.rs
+@@ -136,6 +136,49 @@ pub(crate) fn keybag_create_window<T>(create: impl FnOnce() -> T) -> T {
+     with_window(Rewrite::KeybagCreate, create)
+ }
+ 
++static SNAPSHOT_OPEN: Atomic<bool> = Atomic::new(false);
++
++fn snapshot_open() -> bool {
++    SNAPSHOT_OPEN.load(Relaxed)
++}
++
++/// Opens the level-1 rewrite window for the pinned shared SKS kind-4 record
++/// during `COPY_KEYBAG` resnapshot.
++pub(crate) fn keybag_snapshot_window<T>(copy: impl FnOnce() -> T) -> T {
++    let prev = SNAPSHOT_OPEN.xchg(true, Relaxed);
++    let result = copy();
++    SNAPSHOT_OPEN.store(prev, Relaxed);
++    result
++}
++
++/// Reads and CRC-verifies the first `AXGP` entry in `PREVIOUS_PATH`.
++fn load_shared_sks_key() -> Option<Key> {
++    let file = StoreFile::open_readonly(PREVIOUS_PATH).ok()?;
++    let size = file.size().ok()?;
++    if size < 32 {
++        return None;
++    }
++    let mut head = [0u8; 32];
++    file.read_exact(0, &mut head).ok()?;
++    if &head[..4] != PREVIOUS_MAGIC || head[4] != POLICY_KIND || head[5..8] != [0; 3] {
++        return None;
++    }
++    let len = u32::from_le_bytes([head[24], head[25], head[26], head[27]]) as usize;
++    let crc = u32::from_le_bytes([head[28], head[29], head[30], head[31]]);
++    if len == 0 || len > 65536 || 32u64.checked_add(len as u64)? > size {
++        return None;
++    }
++    let mut val = KVec::new();
++    val.resize(len, 0, GFP_KERNEL).ok()?;
++    file.read_exact(32, &mut val).ok()?;
++    if crc32_ieee(&val) != crc {
++        return None;
++    }
++    let mut uuid = [0u8; 16];
++    uuid.copy_from_slice(&head[8..24]);
++    Some(Key::new(POLICY_KIND, uuid))
++}
++
+ /// Linux's list as an unfinished create's intent recorded it.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub(crate) enum Unfinished {
+@@ -450,6 +493,13 @@ pub(crate) struct Guard<F: ListFile = HostListFile> {
+     allowance: Option<Allowance>,
+     /// This boot's window rewrite is used.
+     window_used: bool,
++    /// Single kind-4 key allowed during an open KeybagCreate transaction.
++    window_key: Option<Key>,
++    /// Single shared SKS enclave-state kind-4 key pinned from PREVIOUS_PATH
++    /// (rewritable only during COPY_KEYBAG resnapshot at level 1, never deleted).
++    shared_sks_key: Option<Key>,
++    /// Whether the snapshot window is open; tests may override.
++    snapshot: fn() -> bool,
+     /// Why the write just allowed rewrites an existing record; its previous
+     /// value is saved first.
+     save_previous: Option<Rewrite>,
+@@ -469,6 +519,14 @@ impl Guard {
+             StoreFile::open_host(OWNED_PATH).map(|_| HostListFile),
+         );
+         guard.allowance = take_allowance();
++        guard.shared_sks_key = load_shared_sks_key();
++        if let Some(ref key) = guard.shared_sks_key {
++            pr_info_ratelimited!(
++                "xART guard: pinned single shared SKS kind-{} record {} for COPY_KEYBAG resnapshot\n",
++                key.kind,
++                Id(&key.uuid)
++            );
++        }
+         guard
+     }
+ }
+@@ -486,6 +544,9 @@ impl<F: ListFile> Guard<F> {
+             refused: 0,
+             allowance: None,
+             window_used: false,
++            window_key: None,
++            shared_sks_key: None,
++            snapshot: snapshot_open,
+             save_previous: None,
+             window: open_window,
+         };
+@@ -615,13 +676,22 @@ impl<F: ListFile> Guard<F> {
+                     e
+                 )
+             }),
+-            Verdict::Refuse if write => match self.take_allowance_for(key) {
+-                Some(why) => {
+-                    self.save_previous = Some(why);
+-                    Ok(())
++            Verdict::Refuse if write => {
++                if self.level < 2
++                    && key.kind == POLICY_KIND
++                    && (self.snapshot)()
++                    && self.shared_sks_key == Some(*key)
++                {
++                    return Ok(());
++                }
++                match self.take_allowance_for(key) {
++                    Some(why) => {
++                        self.save_previous = Some(why);
++                        Ok(())
++                    }
++                    None => Err(self.refuse(key, write)),
+                 }
+-                None => Err(self.refuse(key, write)),
+-            },
++            }
+             Verdict::Refuse => Err(self.refuse(key, write)),
+         }
+     }
+@@ -648,12 +718,24 @@ impl<F: ListFile> Guard<F> {
+             self.allowance = None;
+             return Some(Rewrite::PolicyChange);
+         }
+-        if key.kind != POLICY_KIND || self.window_used {
++        if key.kind != POLICY_KIND {
+             return None;
+         }
+         let why = (self.window)()?;
+-        self.window_used = true;
+-        Some(why)
++        if !self.window_used {
++            self.window_used = true;
++            if why == Rewrite::KeybagCreate {
++                self.window_key = Some(*key);
++                if self.shared_sks_key.is_none() {
++                    self.shared_sks_key = Some(*key);
++                }
++            }
++            return Some(why);
++        }
++        if why == Rewrite::KeybagCreate && self.window_key == Some(*key) {
++            return Some(why);
++        }
++        None
+     }
+ 
+     /// Why the write just allowed rewrites an existing record, if it does.
+@@ -1075,8 +1157,8 @@ mod tests {
+     fn the_default_follows_the_platform() {
+         use crate::profile;
+ 
+-        // Off on M1, whose Touch ID setup rewrites a pre-Linux record.
+-        assert_eq!(level(-1, profile::T8103.xart_guard), None);
++        // Enforced on M1 (T8103); off on M1 Pro/Max until verified.
++        assert_eq!(level(-1, profile::T8103.xart_guard), Some(1));
+         assert_eq!(level(-1, profile::T6000.xart_guard), None);
+         // On where Linux shares the enclave with macOS.
+         assert_eq!(level(-1, profile::T6020.xart_guard), Some(1));
+@@ -1204,11 +1286,38 @@ mod tests {
+         // The one rewrite, which saves the previous value first.
+         assert_eq!(guard.check(&attach, true), Ok(()));
+         assert_eq!(guard.take_save_previous(), Some(Rewrite::KeybagCreate));
+-        // Only one: neither the same record again nor another one.
+-        assert_eq!(guard.check(&attach, true), Err(EPERM));
++        // Same record may be updated again inside KeybagCreate (COPY_KEYBAG);
++        // any other pre-Linux record stays refused.
++        assert_eq!(guard.check(&attach, true), Ok(()));
++        assert_eq!(guard.take_save_previous(), Some(Rewrite::KeybagCreate));
+         assert_eq!(guard.check(&other, true), Err(EPERM));
++        assert_eq!(guard.check(&attach, false), Err(EPERM));
+         // Only the new record is Linux's.
+         assert_eq!(listed(&bytes).as_slice(), &[Some(new)]);
++        assert_eq!(guard.shared_sks_key, Some(attach));
++        Ok(())
++    }
++
++    #[test]
++    fn the_snapshot_window_rewrites_only_the_pinned_shared_record() -> Result<()> {
++        let bytes = RefCell::new(KVec::new());
++        let (shared, other) = (session(1), session(2));
++        let mut guard = Guard::with_file(1, keys(&[shared, other])?, Ok(mem(&bytes)));
++        guard.shared_sks_key = Some(shared);
++
++        guard.snapshot = || false;
++        assert_eq!(guard.check(&shared, true), Err(EPERM));
++
++        guard.snapshot = || true;
++        assert_eq!(guard.check(&shared, true), Ok(()));
++        assert_eq!(guard.check(&shared, false), Err(EPERM));
++        assert_eq!(guard.check(&other, true), Err(EPERM));
++        assert!(bytes.borrow().is_empty());
++
++        let mut strict = Guard::with_file(2, keys(&[shared])?, Ok(mem(&bytes)));
++        strict.shared_sks_key = Some(shared);
++        strict.snapshot = || true;
++        assert_eq!(strict.check(&shared, true), Err(EPERM));
+         Ok(())
+     }
+ 
+-- 
+2.56.1
+

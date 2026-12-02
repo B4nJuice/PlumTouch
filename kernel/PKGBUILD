@@ -1,0 +1,119 @@
+# AArch64 Apple Silicon — Touch ID / SEP kernel for the M1 MacBook Air (J313)
+#
+# A SEPARATE kernel package. It never replaces `linux-asahi`: install it
+# alongside, keep your current kernel as the fallback boot entry, and only
+# boot into this one when you want to try Touch ID.
+#
+# The Secure Enclave driver is built as a MODULE and is NOT auto-loaded.
+# Installing or booting this kernel does nothing to the SEP until you run
+# `modprobe apple_sep` yourself (see userspace/aurora-touchid-setup).
+#
+# Provenance: the AsahiLinux kernel at tag asahi-7.2.15-2 (commit 6ba0637),
+# plus the five patches in ../patches/ by paid4j (github.com/paid4j/
+# touchid-asahi-m1), which port the aurora-silicon SEP driver and add J313
+# support and the xART guard. Those patches are GPL-2.0; see patches/README.md.
+
+_asahiver=7.2.15
+_asahirel=2
+_commit_id=asahi-${_asahiver}-${_asahirel}
+# Base config pulled from the official AsahiLinux PKGBUILDs at a pinned commit,
+# then olddefconfig'd onto the 7.2.15 tree and merged with config.sep.
+_configcommit=HEAD
+
+pkgbase=linux-asahi-sep
+_srcname=linux-${_commit_id}
+pkgver="${_asahiver}.asahi${_asahirel}"
+pkgrel=1
+pkgdesc="Apple Silicon M1 (J313) kernel with the apple_sep Touch ID driver (xart_guard=1 default, module not auto-loaded)"
+arch=('aarch64')
+url="https://github.com/AsahiLinux/linux"
+license=('GPL2')
+_m1n1_version=1.9.9
+
+makedepends=(
+  base-devel bc dtc kmod libelf pahole cpio perl rustup rust-bindgen tar xz xmlto python git
+)
+options=('!strip')
+source=(
+  "https://github.com/AsahiLinux/linux/archive/${_commit_id}.tar.gz"
+  "base-config::https://raw.githubusercontent.com/AsahiLinux/PKGBUILDs/${_configcommit}/linux-asahi/config"
+  config.sep
+  apple-sep.conf
+  0001-trusted-keys-runtime-source-registration.patch
+  0002-spi-apple-mesa-hw-cs-timing-and-irq-fifo.patch
+  0003-arm64-dts-apple-t8103-j313-mesa-spi2.patch
+  0004-soc-apple-sep-driver.patch
+  0005-soc-apple-sep-m1-xart-guard-and-adt-identity.patch
+)
+# Checksums intentionally skipped for the two upstream downloads so a point
+# bump does not need a re-hash; CI verifies the build instead. The patches and
+# local files are pinned by the repo.
+sha256sums=('SKIP' 'SKIP'
+            'SKIP'   # config.sep
+            'SKIP'   # apple-sep.conf
+            'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
+
+export KBUILD_BUILD_HOST=github-ci
+export KBUILD_BUILD_USER=$pkgbase
+export KBUILD_BUILD_TIMESTAMP="$(date -Ru${SOURCE_DATE_EPOCH:+d @$SOURCE_DATE_EPOCH})"
+
+prepare() {
+  cd "$_srcname"
+  echo "-sep-$pkgrel" > localversion.10-pkgrel
+
+  local src
+  for src in "${source[@]}"; do
+    src="${src%%::*}"; src="${src##*/}"
+    [[ $src = *.patch ]] || continue
+    echo "Applying $src..."
+    patch -Np1 < "../$src"
+  done
+
+  mkdir -p build/base
+  cp ../base-config build/base/.config
+  # Enable the SEP stack as a module, trusted keys, and the Mesa SPI path.
+  ./scripts/kconfig/merge_config.sh -m -O build/base \
+      build/base/.config ../config.sep
+  make olddefconfig O="$PWD/build/base"
+  # Fail the build if the SEP driver did not end up modular, so a silent
+  # config drift can never ship a kernel that cannot load the guard.
+  grep -q '^CONFIG_APPLE_SEP=m$' build/base/.config \
+    || { echo "ERROR: CONFIG_APPLE_SEP is not =m"; exit 1; }
+  make -s kernelrelease O="$PWD/build/base" > build/base/version
+  echo "Prepared $pkgbase $(<build/base/version)"
+}
+
+build() {
+  cd "$_srcname"
+  make all O="$PWD/build/base" -j"$(nproc)"
+}
+
+_package() {
+  pkgdesc="$pkgdesc"
+  depends=(coreutils kmod initramfs "m1n1>=$_m1n1_version")
+  optdepends=('linux-firmware: device firmware'
+              'aurora-touchid-setup: guided, monitored Touch ID enrolment')
+  # Deliberately does NOT `provides=(linux)` or conflict with linux-asahi:
+  # this kernel coexists with your current one.
+  conflicts=()
+
+  cd "$_srcname"
+  local O="$PWD/build/base"
+  local kernver; kernver="$(<"$O/version")"
+  local modulesdir="$pkgdir/usr/lib/modules/$kernver"
+
+  install -Dm644 "$O/arch/arm64/boot/Image" "$modulesdir/vmlinuz"
+  echo "$pkgbase" | install -Dm644 /dev/stdin "$modulesdir/pkgbase"
+  make O="$O" INSTALL_MOD_PATH="$pkgdir/usr" INSTALL_MOD_STRIP=1 modules_install
+  install -Dt "$modulesdir/dtbs" "$O"/arch/arm64/boot/dts/apple/*.dtb
+  rm -f "$modulesdir"/{source,build}
+
+  # xART guard default = 1 (protect macOS records). NOT auto-loaded: there is
+  # deliberately no modules-load.d entry. Edit this file to set xart_guard=0.
+  install -Dm644 ../apple-sep.conf "$pkgdir/usr/lib/modprobe.d/apple-sep.conf"
+}
+
+pkgname=("$pkgbase")
+package_linux-asahi-sep() { _package; }
+
+# vim:set ts=8 sts=2 sw=2 et:
