@@ -1,10 +1,14 @@
 name: build-packages
 # Heavy: compiles the linux-asahi-sep kernel and the plumtouch package on an
-# arm64 runner, inside an Arch Linux ARM container. Manual trigger only — the
-# kernel build takes a long time and a lot of resources.
+# arm64 runner, inside an Arch Linux ARM container. Manual trigger only.
 #
-# NOTE: best-effort recipe, iterated against real CI. Needs an arm64 runner
-# (ubuntu-24.04-arm). See docs/BUILDING.md.
+# The first run is a cold, full kernel build (~30-40 min). After that, ccache
+# (cached between runs) makes incremental builds much faster: only the C files
+# that actually changed — in practice the SEP driver we edit — recompile; the
+# rest of the kernel is reused. Rust objects are not ccached, so they still
+# rebuild, but they are a small fraction of the tree.
+#
+# Needs an arm64 runner (ubuntu-24.04-arm). See docs/BUILDING.md.
 on:
   workflow_dispatch:
 
@@ -24,18 +28,36 @@ jobs:
           # Use the distro Rust (matches AsahiLinux's own linux-asahi build) rather
           # than rustup's latest stable, which can be too new for this kernel.
           pacman -Syu --noconfirm --needed --disable-sandbox \
-            base-devel sudo bc dtc kmod libelf pahole cpio perl rust rust-src \
+            base-devel sudo ccache bc dtc kmod libelf pahole cpio perl rust rust-src \
             rust-bindgen clang llvm lld tar xz xmlto python git
           # makepkg refuses to run as root: make an unprivileged builder with
           # passwordless pacman (makepkg -s installs the listed makedepends).
           useradd -m builder || true
           echo 'builder ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/builder
+          # ccache + makepkg source cache, both owned by the build user.
+          mkdir -p /cache/ccache /cache/src
+          chown -R builder:builder /cache
       - uses: actions/checkout@v4
+      - name: Restore compile cache
+        uses: actions/cache@v4
+        with:
+          path: /cache
+          # New key each commit so the cache is always re-saved; restore-keys
+          # falls back to the most recent prior cache for an incremental build.
+          key: build-cache-${{ github.sha }}
+          restore-keys: |
+            build-cache-
       - name: Build linux-asahi-sep
         run: |
           cp -r kernel /home/builder/kernel
           chown -R builder:builder /home/builder/kernel
-          sudo -u builder bash -lc 'cd ~/kernel && makepkg -s --noconfirm --skipchecksums'
+          sudo -u builder bash -lc '
+            export PATH=/usr/lib/ccache/bin:$PATH
+            export CCACHE_DIR=/cache/ccache CCACHE_MAXSIZE=5G
+            export SRCDEST=/cache/src
+            ccache -z >/dev/null 2>&1 || true
+            cd ~/kernel && makepkg -s --noconfirm --skipchecksums
+            rc=$?; echo "=== ccache stats ==="; ccache -s || true; exit $rc'
       - name: Build plumtouch (userspace tools)
         run: |
           cp -r userspace /home/builder/userspace
