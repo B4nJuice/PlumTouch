@@ -1,0 +1,88 @@
+#!/bin/sh
+# plumtouch-setup — guided, MONITORED Touch ID setup for the M1 (J313).
+#
+# This is the "hardened level 1" safety layer. It never lets the Secure Enclave
+# touch macOS's data without you seeing it:
+#
+#   1. images the shared gigalocker partition READ-ONLY (before),
+#   2. makes you type an explicit confirmation,
+#   3. loads apple_sep (xart_guard from modprobe.d, default 1) and enrols,
+#   4. images it READ-ONLY again (after),
+#   5. diffs the two and shows EXACTLY which records changed,
+#   6. stops loudly if anything beyond the expected setup rewrite changed.
+#
+# It writes nothing to the partition. The before-image is kept for forensics
+# only — never restore it (anti-replay would reject it). Run as root, on AC.
+set -eu
+
+LIB=/usr/lib/plumtouch
+STATE="${PLUMTOUCH_STATE:-/var/lib/plumtouch}"
+PART=/dev/disk/by-partlabel/iBootSystemContainer
+PY=python3
+
+die() { echo "plumtouch-setup: $*" >&2; exit 1; }
+[ "$(id -u)" = 0 ] || die "run as root"
+[ -e "$PART" ] || die "$PART not found (is this the internal M1 disk?)"
+for t in gl_snapshot.py gl_diff.py apfs_gl_locate.py; do
+  [ -r "$LIB/$t" ] || die "missing tool $LIB/$t (reinstall the package)"
+done
+mkdir -p "$STATE"
+
+image() {  # $1 = label -> echoes the image path
+  img="$STATE/gl-$1-$(date +%Y%m%d-%H%M%S).img"
+  dd if="$PART" of="$img" bs=4M status=none
+  chmod 600 "$img"
+  echo "$img"
+}
+
+echo "== Step 1/5: read-only image of the shared gigalocker (before) =="
+PRE_IMG=$(image before)
+"$PY" -I "$LIB/apfs_gl_locate.py" "$PRE_IMG" --expect-block 1236 \
+  || die "APFS layout check failed on the before-image; stopping before any change"
+"$PY" -I "$LIB/gl_snapshot.py" "$PRE_IMG" -o "$STATE/pre.json"
+echo "   before-image: $PRE_IMG"
+
+cat <<'WARN'
+
+== Step 2/5: your explicit consent ==
+Enrolling Touch ID on this M1 makes the Secure Enclave rewrite ONE xART record
+that predates Linux (backed up first). Everything else is refused by the guard.
+This cannot be undone by restoring an image. macOS, recoveryOS and FileVault
+share this storage. Proceed only on AC power and only if you accept this.
+WARN
+printf 'Type exactly  I CONSENT  to continue: '
+read -r reply
+[ "$reply" = "I CONSENT" ] || die "not confirmed; nothing was changed"
+
+echo "== Step 3/5: load the driver and enrol =="
+if ! grep -qw '^apple_sep' /proc/modules; then
+  modprobe apple_sep                       # options (xart_guard) come from modprobe.d
+fi
+# Wait briefly for the biometric node, then enrol the invoking user's finger.
+i=0; while [ ! -c /dev/sep-bio ] && [ $i -lt 60 ]; do sleep 0.5; i=$((i+1)); done
+[ -c /dev/sep-bio ] || die "/dev/sep-bio did not appear; check 'dmesg' and 'aurora-sep status'"
+fprintd-enroll "${SUDO_USER:-root}" || die "enrolment failed; see dmesg"
+
+echo "== Step 4/5: read-only image of the gigalocker (after) =="
+POST_IMG=$(image after)
+"$PY" -I "$LIB/apfs_gl_locate.py" "$POST_IMG" --expect-block 1236 \
+  || echo "WARNING: APFS layout check flagged the after-image; review below"
+"$PY" -I "$LIB/gl_snapshot.py" "$POST_IMG" -o "$STATE/post.json"
+
+echo "== Step 5/5: what changed in macOS-shared storage =="
+set +e
+"$PY" -I "$LIB/gl_diff.py" "$STATE/pre.json" "$STATE/post.json"
+rc=$?
+set -e
+echo
+case $rc in
+  0) echo "OK: only new records that Linux created. No pre-existing record changed." ;;
+  1) echo "REVIEW: a pre-existing record changed. One backed-up setup rewrite is"
+     echo "        expected on M1; anything more is not. Backup is in"
+     echo "        /var/lib/aurora-sep-xart-policy-previous.bin . Check the lines above." ;;
+  *) echo "STOP: unexpected gigalocker change (exit $rc). Do NOT rely on this yet;"
+     echo "      boot macOS and check Touch ID + keychain, and report the diff." ;;
+esac
+echo
+echo "before-image kept at: $PRE_IMG  (for diffing only — never restore it)"
+echo "Next: wire PAM with 'plumtouch-pam --enable' once you are satisfied."
