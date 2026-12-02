@@ -1,0 +1,34 @@
+name: tests
+# Fast, always-on checks: the guard safety model and that the kernel patches
+# still apply cleanly on their pinned base. No kernel compile here.
+on:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  guard-model:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.x' }
+      - name: Run the xART guard safety tests
+        run: |
+          cd tests
+          python3 test_guard.py
+
+  patches-apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify the 5 patches apply on AsahiLinux asahi-7.2.15-2
+        run: |
+          git clone --filter=blob:none --no-checkout https://github.com/AsahiLinux/linux.git base
+          cd base
+          git -c advice.detachedHead=false checkout asahi-7.2.15-2
+          git config user.email ci@localhost
+          git config user.name ci
+          git am ../kernel/0001-*.patch ../kernel/0002-*.patch ../kernel/0003-*.patch \
+                 ../kernel/0004-*.patch ../kernel/0005-*.patch
+          test -f drivers/soc/apple/xart_guard.rs
+          echo "All five patches applied cleanly and the SEP driver is present."
