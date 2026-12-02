@@ -3,10 +3,8 @@ name: build-packages
 # arm64 runner, inside an Arch Linux ARM container. Manual trigger only — the
 # kernel build takes a long time and a lot of resources.
 #
-# NOTE: this is a best-effort recipe. It has NOT been run by the author; treat
-# the first green run as the real validation. It needs an arm64 runner
-# (ubuntu-24.04-arm — available for public repos; a private repo may need a
-# paid plan or a self-hosted arm64 runner). See docs/BUILDING.md.
+# NOTE: best-effort recipe, iterated against real CI. Needs an arm64 runner
+# (ubuntu-24.04-arm). See docs/BUILDING.md.
 on:
   workflow_dispatch:
 
@@ -19,14 +17,23 @@ jobs:
     steps:
       - name: Install build dependencies
         run: |
+          # pacman 7's download sandbox (Landlock/alpm user) is not permitted in
+          # this container; disable it so database sync and installs work.
+          sed -i '/^\[options\]/a DisableSandbox' /etc/pacman.conf
           pacman-key --init || true
-          pacman -Syu --noconfirm --needed base-devel bc dtc kmod libelf pahole \
-            cpio perl rustup rust-bindgen tar xz xmlto python git
-          rustup default stable || true
+          pacman -Syu --noconfirm --needed --disable-sandbox \
+            base-devel sudo bc dtc kmod libelf pahole cpio perl rustup \
+            rust-bindgen clang llvm lld tar xz xmlto python git
+          # makepkg refuses to run as root: make an unprivileged builder with
+          # passwordless pacman (makepkg -s installs the listed makedepends).
+          useradd -m builder || true
+          echo 'builder ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/builder
+          # The kernel's Rust build needs a toolchain with the rust-src component.
+          rustup default stable
+          rustup component add rust-src
       - uses: actions/checkout@v4
       - name: Build linux-asahi-sep
         run: |
-          useradd -m builder
           cp -r kernel /home/builder/kernel
           chown -R builder:builder /home/builder/kernel
           sudo -u builder bash -lc 'cd ~/kernel && makepkg -s --noconfirm --skipchecksums'
