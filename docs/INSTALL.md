@@ -9,7 +9,8 @@ entry. The new kernel is added alongside it; you pick it at the GRUB menu.
 
 ## 0. Get the packages
 
-From the `build-packages` CI artifact (or `makepkg`, see [BUILDING.md](BUILDING.md)):
+From a [GitHub Release](https://github.com/B4nJuice/PlumTouch/releases), the
+`build-packages` CI artifact, or `makepkg` (see [BUILDING.md](BUILDING.md)):
 
 ```
 linux-asahi-sep-7.2.15.asahi2-1-aarch64.pkg.tar.xz
@@ -111,3 +112,26 @@ sudo grub-mkconfig -o /boot/grub/grub.cfg
 `linux-asahi` was never removed, so you keep booting as before. Never restore an
 old gigalocker image over the partition — see
 [DECISION-AND-RUNBOOK.md](DECISION-AND-RUNBOOK.md).
+
+## Install with pacman (local repo)
+
+For a private project, use a **local pacman repo** (not the public AUR). One repo
+can hold the kernel, `plumtouch` and `waytouch`; pacman then resolves
+dependencies and handles upgrades.
+
+```sh
+mkdir -p ~/pacman/touchid && cd ~/pacman/touchid
+cp /path/to/linux-asahi-sep-*.pkg.tar.* /path/to/plumtouch-*.pkg.tar.* .
+repo-add touchid.db.tar.zst *.pkg.tar.*
+```
+
+Add once to `/etc/pacman.conf`:
+
+```ini
+[touchid]
+SigLevel = Optional TrustAll
+Server = file:///home/YOUR_USER/pacman/touchid
+```
+
+Then `sudo pacman -Sy && sudo pacman -S linux-asahi-sep plumtouch`. A turnkey
+helper (`~/touchid-pacman-repo.sh`) sets this up from your downloaded packages.
