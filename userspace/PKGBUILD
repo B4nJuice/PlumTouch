@@ -21,13 +21,14 @@ depends=('python' 'coreutils' 'kmod' 'util-linux'
 optdepends=('linux-asahi-sep: the kernel with the apple_sep Touch ID driver'
             'pam: Touch ID for sudo/login/hyprlock via plumtouch-pam')
 # tools are verified read-only utilities kept beside this PKGBUILD by the repo
-source=('plumtouch-setup' 'plumtouch-pam'
+source=('plumtouch-setup' 'plumtouch-enroll' 'plumtouch-pam'
         'gl_scan.py' 'gl_snapshot.py' 'gl_diff.py' 'apfs_gl_locate.py')
-sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
+sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
 
 package() {
-  install -Dm755 plumtouch-setup "$pkgdir/usr/bin/plumtouch-setup"
-  install -Dm755 plumtouch-pam   "$pkgdir/usr/bin/plumtouch-pam"
+  install -Dm755 plumtouch-setup  "$pkgdir/usr/bin/plumtouch-setup"
+  install -Dm755 plumtouch-enroll "$pkgdir/usr/bin/plumtouch-enroll"
+  install -Dm755 plumtouch-pam    "$pkgdir/usr/bin/plumtouch-pam"
   for t in gl_scan.py gl_snapshot.py gl_diff.py apfs_gl_locate.py; do
     install -Dm755 "$t" "$pkgdir/usr/lib/plumtouch/$t"
   done

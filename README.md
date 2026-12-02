@@ -56,7 +56,7 @@ at level 1. You start protected and can drop to 0 in one command. Full detail:
 
 ```
 kernel/      PKGBUILD for linux-asahi-sep + the 5 patches + config fragment + modprobe.d
-userspace/   PKGBUILD for `plumtouch`: the monitored setup, PAM glue, and read-only tools
+userspace/   PKGBUILD for `plumtouch`: monitored setup + enrol, PAM glue, read-only tools
 tools/       independent read-only APFS/gigalocker inspectors (gl_snapshot, gl_diff, apfs_gl_locate)
 tests/       standalone safety model of the guard (26 tests, no SEP, no disk)
 patches/     provenance of the kernel patches
@@ -75,9 +75,15 @@ docs/        decision & runbook, architecture, oracle findings, risks, building
 3. Install `linux-asahi-sep` alongside your current kernel; keep the old entry.
 4. Boot it. Nothing has touched the SEP yet.
 5. Run `sudo plumtouch-setup` — it images the gigalocker, asks for consent,
-   enrols, re-images, and shows exactly what changed.
+   enrols, re-images, and shows exactly what changed. Add more fingers later with
+   `sudo plumtouch-enroll <finger>` (same monitoring).
 6. If the diff is clean, `sudo plumtouch-pam --enable` (password kept as
    fallback). Boot macOS once and confirm its Touch ID, keychain and FileVault.
+
+Exact, machine-specific commands (GRUB, rollback) are in
+[`docs/INSTALL.md`](docs/INSTALL.md). For Touch ID at the **Wayland lock screen**,
+add **[WayTouch](https://github.com/B4nJuice/WayTouch)** — a thin display layer
+that wires your locker's PAM and defers all enrolment back to PlumTouch.
 
 ## Safety model
 
@@ -88,6 +94,12 @@ docs/        decision & runbook, architecture, oracle findings, risks, building
   macOS record fails closed, exactly one backed-up setup rewrite is allowed, a
   crash mid-write loses nothing.
 - Hard rule: **never restore a gigalocker image** over the partition.
+
+## Related
+
+- **[WayTouch](https://github.com/B4nJuice/WayTouch)** — Touch ID at the Wayland
+  lock screen (hyprlock, swaylock, …), built on PlumTouch. It is display-only:
+  enrolment is delegated back here to `plumtouch-setup` / `plumtouch-enroll`.
 
 ## Credits & license
 
