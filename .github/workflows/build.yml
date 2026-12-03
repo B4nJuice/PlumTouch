@@ -1,6 +1,6 @@
 name: build-packages
-# Heavy: compiles the linux-asahi-sep kernel and the plumtouch package on an
-# arm64 runner, inside an Arch Linux ARM container. Manual trigger only.
+# Heavy: compiles the linux-asahi-sep kernel, the plumtouch package and the
+# aurora userspace stack on an arm64 runner, inside an Arch Linux ARM container. Manual trigger only.
 #
 # The first run is a cold, full kernel build (~30-40 min). After that, ccache
 # (cached between runs) makes incremental builds much faster: only the C files
@@ -74,4 +74,30 @@ jobs:
           path: |
             /home/builder/kernel/*.pkg.tar.*
             /home/builder/userspace/*.pkg.tar.*
+          if-no-files-found: error
+
+  aurora:
+    # The aurora-silicon userspace stack (libfprint/fprintd with the SEP driver,
+    # aurora-sep services...) built from a pinned alarm-aurora commit. ~5 min.
+    runs-on: ubuntu-24.04-arm
+    container:
+      image: menci/archlinuxarm:base-devel
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sed -i '/^\[options\]/a DisableSandbox' /etc/pacman.conf
+          pacman-key --init || true
+          pacman -Syu --noconfirm --needed --disable-sandbox $(grep -v '^#' ci/aurora-makedepends.txt)
+          useradd -m builder || true
+          echo 'builder ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/builder
+      - name: Build the aurora stack
+        run: |
+          cp -r ci /home/builder/ci && chown -R builder:builder /home/builder/ci
+          sudo -u builder INSTALL_INTERMEDIATE=1 bash -lc '~/ci/build-aurora.sh ~/aurora-out'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aurora-packages
+          path: /home/builder/aurora-out/*.pkg.tar.*
           if-no-files-found: error

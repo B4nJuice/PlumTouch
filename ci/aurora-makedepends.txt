@@ -1,0 +1,7 @@
+# Arch packages needed to build the aurora stack (ci/build-aurora.sh).
+# Union of the six PKGBUILDs' makedepends plus the libraries they link to.
+base-devel git sudo
+meson ninja gettext gtk-doc perl python make gcc
+glib2 glib2-devel gobject-introspection systemd systemd-libs
+libgusb libgudev nss openssl pixman
+dbus polkit pam
