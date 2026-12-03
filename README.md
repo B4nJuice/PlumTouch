@@ -57,10 +57,6 @@ curl -fLO https://github.com/B4nJuice/PlumTouch/releases/latest/download/plumtou
   bash plumtouch-install.sh --minimal
   ```
 
-(While the repository is private, use `gh release download -R B4nJuice/PlumTouch
--p plumtouch-install.sh` instead of `curl`: the installer then downloads the
-packages with `gh` too.)
-
 It works in **two phases with one reboot**, and you just run it again after the
 reboot:
 
@@ -190,6 +186,14 @@ none of this. PlumTouch is for the sensor already built into the keyboard.
 
 Issues and pull requests welcome — see [`CONTRIBUTING.md`](CONTRIBUTING.md) and
 [`SECURITY.md`](SECURITY.md). Reports from other M1 machines are especially useful.
+
+## Name and forks
+
+The code is GPL-2.0: you are free to study, modify, fork and redistribute it
+under the same licence. The **PlumTouch** and **WayTouch** names, however, refer
+to this project: forks and modified versions must use a different name and must
+not present themselves as the official project. Contributions are welcome here
+through pull requests.
 
 ## Credits & license
 
