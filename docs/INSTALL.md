@@ -9,10 +9,10 @@ entry. The new kernel is added alongside it; you pick it at the GRUB menu.
 
 ## Automatic install (recommended)
 
-Download the installer (or with `curl`, once the repository is public):
+Download the installer:
 
 ```sh
-gh release download -R B4nJuice/PlumTouch -p plumtouch-install.sh
+curl -fLO https://github.com/B4nJuice/PlumTouch/releases/latest/download/plumtouch-install.sh
 ```
 
 Then **either** the full install, PlumTouch + WayTouch (recommended):
@@ -160,7 +160,7 @@ old gigalocker image over the partition — see
 
 ## Install with pacman (local repo)
 
-For a private project, use a **local pacman repo** (not the public AUR). One repo
+To install and upgrade with plain `pacman`, use a **local pacman repo**. One repo
 can hold the kernel, `plumtouch` and `waytouch`; pacman then resolves
 dependencies and handles upgrades.
 
