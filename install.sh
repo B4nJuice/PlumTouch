@@ -95,7 +95,8 @@ get_packages() {  # fills $PKGDIR with the release's .pkg.tar.* (or uses --from)
     local t=$TAG; [ "$t" = latest ] && t=$(gh release view -R "$REPO" --json tagName -q .tagName)
     gh release download "$t" -R "$REPO" -p '*.pkg.tar.*' -p SHA256SUMS -D "$PKGDIR"
   else
-    local api="https://api.github.com/repos/$REPO/releases/$([ "$TAG" = latest ] && echo latest || echo "tags/$TAG")"
+    local api="https://api.github.com/repos/$REPO/releases/latest"
+    [ "$TAG" = latest ] || api="https://api.github.com/repos/$REPO/releases/tags/$TAG"
     curl -fsSL "$api" | python3 -c 'import json,sys
 for a in json.load(sys.stdin)["assets"]:
     n=a["name"]
