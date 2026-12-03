@@ -9,10 +9,22 @@ entry. The new kernel is added alongside it; you pick it at the GRUB menu.
 
 ## Automatic install (recommended)
 
+Download the installer (or with `curl`, once the repository is public):
+
 ```sh
-gh release download -R B4nJuice/PlumTouch -p plumtouch-install.sh   # or curl, once public
-bash plumtouch-install.sh              # PlumTouch + WayTouch
-bash plumtouch-install.sh --minimal    # PlumTouch only
+gh release download -R B4nJuice/PlumTouch -p plumtouch-install.sh
+```
+
+Then **either** the full install, PlumTouch + WayTouch (recommended):
+
+```sh
+bash plumtouch-install.sh
+```
+
+**or** the minimal install, PlumTouch only:
+
+```sh
+bash plumtouch-install.sh --minimal
 ```
 
 Run it once on your usual kernel (phase A: kernel + GRUB entry), reboot into

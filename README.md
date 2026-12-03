@@ -35,13 +35,27 @@ same steps were done by hand there): the one-command installer, and
 
 ## Install
 
-One command, on the MacBook Air, from your normal Asahi kernel:
+On the MacBook Air, from your normal Asahi kernel:
+
+**1. Download the installer:**
 
 ```sh
 curl -fLO https://github.com/B4nJuice/PlumTouch/releases/latest/download/plumtouch-install.sh
-bash plumtouch-install.sh            # PlumTouch + WayTouch (recommended)
-bash plumtouch-install.sh --minimal  # PlumTouch only, no WayTouch
 ```
+
+**2. Then pick ONE of the two:**
+
+- **Full install (recommended)** — PlumTouch + WayTouch (lock screen + Touch ID window):
+
+  ```sh
+  bash plumtouch-install.sh
+  ```
+
+- **Minimal install** — PlumTouch only, without WayTouch:
+
+  ```sh
+  bash plumtouch-install.sh --minimal
+  ```
 
 (While the repository is private, use `gh release download -R B4nJuice/PlumTouch
 -p plumtouch-install.sh` instead of `curl`: the installer then downloads the
