@@ -13,7 +13,24 @@
 #
 # It writes nothing to the partition. The before-image is kept for forensics
 # only — never restore it (anti-replay would reject it). Run as root, on AC.
+#
+# Usage: plumtouch-setup [--consent] [finger]     (finger: right-index-finger…)
+#   --consent skips the typed "I CONSENT" (for an installer/front-end that has
+#   already shown the same warning and collected consent).
 set -eu
+
+CONSENT=0
+FINGER=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --consent) CONSENT=1 ;;
+    -h|--help) sed -n '2,/^set -eu/p' "$0" | sed 's/^# \{0,1\}//;/^set -eu/d'; exit 0 ;;
+    -*) echo "plumtouch-setup: unknown option $1" >&2; exit 2 ;;
+    *) FINGER="$1" ;;
+  esac
+  shift
+done
+if [ -n "${PKEXEC_UID:-}" ]; then USER_NAME=$(id -un "$PKEXEC_UID"); else USER_NAME="${SUDO_USER:-root}"; fi
 
 LIB=/usr/lib/plumtouch
 STATE="${PLUMTOUCH_STATE:-/var/lib/plumtouch}"
@@ -61,9 +78,13 @@ that predates Linux (backed up first). Everything else is refused by the guard.
 This cannot be undone by restoring an image. macOS, recoveryOS and FileVault
 share this storage. Proceed only on AC power and only if you accept this.
 WARN
-printf 'Type exactly  I CONSENT  to continue: '
-read -r reply
-[ "$reply" = "I CONSENT" ] || die "not confirmed; nothing was changed"
+if [ "$CONSENT" = 1 ]; then
+  echo "Consent given by the caller (--consent)."
+else
+  printf 'Type exactly  I CONSENT  to continue: '
+  read -r reply
+  [ "$reply" = "I CONSENT" ] || die "not confirmed; nothing was changed"
+fi
 
 echo "== Step 3/5: load the driver and enrol =="
 if ! grep -qw '^apple_sep' /proc/modules; then
@@ -72,7 +93,11 @@ fi
 # Wait briefly for the biometric node, then enrol the invoking user's finger.
 i=0; while [ ! -c /dev/sep-bio ] && [ $i -lt 60 ]; do sleep 0.5; i=$((i+1)); done
 [ -c /dev/sep-bio ] || die "/dev/sep-bio did not appear; check 'dmesg' and 'aurora-sep status'"
-fprintd-enroll "${SUDO_USER:-root}" || die "enrolment failed; see dmesg"
+if [ -n "$FINGER" ]; then
+  fprintd-enroll -f "$FINGER" "$USER_NAME" || die "enrolment failed; see dmesg"
+else
+  fprintd-enroll "$USER_NAME" || die "enrolment failed; see dmesg"
+fi
 
 echo "== Step 4/5: read-only image of the gigalocker (after) =="
 POST_IMG=$(image after)

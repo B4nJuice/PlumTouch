@@ -61,14 +61,54 @@ jobs:
           name: packages
           path: dist/*
 
+  aurora:
+    # The aurora-silicon userspace stack (libfprint/fprintd with the SEP driver,
+    # aurora-sep services...) built from a pinned alarm-aurora commit. ~5 min.
+    runs-on: ubuntu-24.04-arm
+    container:
+      image: menci/archlinuxarm:base-devel
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+      - name: Install build dependencies
+        run: |
+          sed -i '/^\[options\]/a DisableSandbox' /etc/pacman.conf
+          pacman-key --init || true
+          pacman -Syu --noconfirm --needed --disable-sandbox $(grep -v '^#' ci/aurora-makedepends.txt)
+          useradd -m builder || true
+          echo 'builder ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/builder
+      - name: Build the aurora stack
+        run: |
+          cp -r ci /home/builder/ci && chown -R builder:builder /home/builder/ci
+          sudo -u builder INSTALL_INTERMEDIATE=1 bash -lc '~/ci/build-aurora.sh ~/aurora-out'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aurora-packages
+          path: /home/builder/aurora-out/*.pkg.tar.*
+          if-no-files-found: error
+
   release:
-    needs: build
+    needs: [build, aurora]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
           name: packages
           path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: aurora-packages
+          path: dist
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+          path: src
+      - name: Attach the installer and checksums
+        run: |
+          cp src/install.sh dist/plumtouch-install.sh
+          cd dist && sha256sum * > SHA256SUMS
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
@@ -79,7 +119,12 @@ jobs:
           body: |
             PlumTouch — Touch ID on Linux for the Apple M1 MacBook Air (J313).
 
-            Assets: the `linux-asahi-sep` kernel and the `plumtouch` userspace package.
-            Install with [`docs/INSTALL.md`](https://github.com/B4nJuice/PlumTouch/blob/main/docs/INSTALL.md)
-            (installs alongside your `linux-asahi`; nothing touches the Secure Enclave
-            until you run `plumtouch-setup`). Not yet hardware-tested by the author.
+            Assets: the `linux-asahi-sep` kernel, the `plumtouch` userspace package,
+            the six aurora-silicon userspace packages it runs on, the installer
+            `plumtouch-install.sh` and `SHA256SUMS`.
+
+            Install: download `plumtouch-install.sh` and run `bash plumtouch-install.sh`
+            (WayTouch lock screen included; `--minimal` for PlumTouch only).
+            Full guide: [`docs/INSTALL.md`](https://github.com/B4nJuice/PlumTouch/blob/main/docs/INSTALL.md).
+            Tested end to end on a MacBook Air M1 (J313): enrolment, sudo, hyprlock,
+            and macOS Touch ID still working afterwards.

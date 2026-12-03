@@ -25,3 +25,20 @@ Reboot into `linux-asahi-sep`. Nothing has touched the SEP yet. Then run
 `sudo plumtouch-setup`. See DECISION-AND-RUNBOOK.md.
 
 > The author has not built these; the first green CI run is the real check.
+
+## The aurora driver stack
+
+PlumTouch runs on aurora-silicon's userspace (libfprint with the SEP driver,
+fprintd with durable delete, aurora-sep services). CI builds it from aurora's
+own PKGBUILDs at a pinned `alarm-aurora` commit, unmodified:
+
+```sh
+sudo pacman -S --needed $(grep -v '^#' ci/aurora-makedepends.txt)
+INSTALL_INTERMEDIATE=1 ci/build-aurora.sh ~/aurora-out   # ~5 min on the M1
+```
+
+`INSTALL_INTERMEDIATE=1` installs the freshly built `libfprint-aurora` so that
+`fprintd-aurora` can link against it (they depend on each other at runtime, so
+the build uses `makepkg -d`). Leave it unset on a machine that already has
+`libfprint-aurora` installed. To move to a newer aurora, change
+`ALARM_AURORA_COMMIT` in the script and let CI rebuild.

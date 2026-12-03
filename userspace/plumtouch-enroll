@@ -10,16 +10,40 @@
 # gigalocker READ-ONLY before and after and shows exactly which SEP records
 # changed — the same hardened-level-1 safety as plumtouch-setup.
 #
-# Usage:  plumtouch-enroll [finger]     (default: right-index-finger)
+# Usage:  plumtouch-enroll [--consent] [finger]           add a finger
+#         plumtouch-enroll [--consent] --remove <finger>  remove one finger
+#   finger defaults to right-index-finger. --consent skips the typed
+#   "I CONSENT" prompt: only for front-ends (WayTouch's manager) that have
+#   already shown the same warning and collected consent themselves.
 set -eu
 
-FINGER="${1:-right-index-finger}"
+MODE=enroll
+CONSENT=0
+FINGER=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --consent) CONSENT=1 ;;
+    --remove)  MODE=remove ;;
+    -h|--help) sed -n '2,/^set -eu/p' "$0" | sed 's/^# \{0,1\}//;/^set -eu/d'; exit 0 ;;
+    -*) echo "plumtouch-enroll: unknown option $1" >&2; exit 2 ;;
+    *)  FINGER="$1" ;;
+  esac
+  shift
+done
+[ "$MODE" = remove ] && [ -z "$FINGER" ] && { echo "plumtouch-enroll: --remove needs a finger name" >&2; exit 2; }
+FINGER="${FINGER:-right-index-finger}"
+case "$FINGER" in
+  left-thumb|left-index-finger|left-middle-finger|left-ring-finger|left-little-finger|\
+  right-thumb|right-index-finger|right-middle-finger|right-ring-finger|right-little-finger) ;;
+  *) echo "plumtouch-enroll: unknown finger '$FINGER' (e.g. left-index-finger)" >&2; exit 2 ;;
+esac
 LIB=/usr/lib/plumtouch
 STATE="${PLUMTOUCH_STATE:-/var/lib/plumtouch}"
 PART=/dev/disk/by-partlabel/iBootSystemContainer
 PLUMTOUCH_SETUP=/usr/bin/plumtouch-setup
 PY=python3
-USER_NAME="${SUDO_USER:-$(id -un)}"
+# Under pkexec (WayTouch manager) the caller is in PKEXEC_UID, not SUDO_USER.
+if [ -n "${PKEXEC_UID:-}" ]; then USER_NAME=$(id -un "$PKEXEC_UID"); else USER_NAME="${SUDO_USER:-$(id -un)}"; fi
 
 die() { echo "plumtouch-enroll: $*" >&2; exit 1; }
 [ "$(id -u)" = 0 ] || die "run as root (sudo plumtouch-enroll)"
@@ -67,21 +91,31 @@ PRE_IMG=$(image before)
 "$PY" -I "$LIB/gl_snapshot.py" "$PRE_IMG" -o "$STATE/pre.json"
 echo "   before-image: $PRE_IMG"
 
+if [ "$MODE" = remove ]; then VERB="Removing"; else VERB="Enrolling"; fi
 cat <<WARN
 
 == Step 2/5: your explicit consent ==
-Enrolling '$FINGER' makes the Secure Enclave write a session record to storage
+$VERB '$FINGER' makes the Secure Enclave write a session record to storage
 shared with macOS. The guard (xart_guard=1) refuses any rewrite of a pre-Linux
 record. This cannot be undone by restoring an image. Proceed on AC power only.
 WARN
-printf 'Type exactly  I CONSENT  to continue: '
-read -r reply
-[ "$reply" = "I CONSENT" ] || die "not confirmed; nothing was changed"
+if [ "$CONSENT" = 1 ]; then
+  echo "Consent given by the caller (--consent)."
+else
+  printf 'Type exactly  I CONSENT  to continue: '
+  read -r reply
+  [ "$reply" = "I CONSENT" ] || die "not confirmed; nothing was changed"
+fi
 
-echo "== Step 3/5: enrol $FINGER for $USER_NAME =="
 i=0; while [ ! -c /dev/sep-bio ] && [ $i -lt 60 ]; do sleep 0.5; i=$((i+1)); done
 [ -c /dev/sep-bio ] || die "/dev/sep-bio did not appear; check dmesg and 'aurora-sep status'"
-fprintd-enroll -f "$FINGER" "$USER_NAME" || die "enrolment failed; see dmesg"
+if [ "$MODE" = remove ]; then
+  echo "== Step 3/5: remove $FINGER for $USER_NAME =="
+  fprintd-delete "$USER_NAME" -f "$FINGER" || die "removal failed; see dmesg"
+else
+  echo "== Step 3/5: enrol $FINGER for $USER_NAME =="
+  fprintd-enroll -f "$FINGER" "$USER_NAME" || die "enrolment failed; see dmesg"
+fi
 
 echo "== Step 4/5: read-only image of the gigalocker (after) =="
 POST_IMG=$(image after)
@@ -97,7 +131,7 @@ set -e
 echo
 case $rc in
   0) echo "OK: only records Linux owns changed. No pre-existing record was touched." ;;
-  1) echo "REVIEW: a pre-existing record changed. Adding a finger should not rewrite"
+  1) echo "REVIEW: a pre-existing record changed. A finger change should not rewrite"
      echo "        a pre-Linux record on a warm driver — inspect the diff above and,"
      echo "        if unsure, boot macOS and verify Touch ID + keychain before trusting." ;;
   *) echo "STOP: unexpected gigalocker change (exit $rc). Do NOT rely on this; report it." ;;

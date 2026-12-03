@@ -7,6 +7,24 @@ here touches the Secure Enclave until you run `plumtouch-setup` in step 6.
 Your current `linux-asahi` kernel stays installed and stays the default boot
 entry. The new kernel is added alongside it; you pick it at the GRUB menu.
 
+## Automatic install (recommended)
+
+```sh
+gh release download -R B4nJuice/PlumTouch -p plumtouch-install.sh   # or curl, once public
+bash plumtouch-install.sh              # PlumTouch + WayTouch
+bash plumtouch-install.sh --minimal    # PlumTouch only
+```
+
+Run it once on your usual kernel (phase A: kernel + GRUB entry), reboot into
+`linux-asahi-sep`, run it again (phase B: driver stack, monitored enrolment,
+PAM, then WayTouch unless `--minimal`). It verifies `SHA256SUMS`, refuses to run
+on anything but a J313, asks before every step, and `--dry-run` prints the plan
+without changing anything. `--from DIR` installs from packages you already have.
+
+The rest of this page is the same thing **by hand**, step by step.
+
+## Manual install
+
 ## 0. Get the packages
 
 From a [GitHub Release](https://github.com/B4nJuice/PlumTouch/releases), the
@@ -14,8 +32,15 @@ From a [GitHub Release](https://github.com/B4nJuice/PlumTouch/releases), the
 
 ```
 linux-asahi-sep-7.2.15.asahi2-1-aarch64.pkg.tar.xz
-plumtouch-0.1.0-1-any.pkg.tar.xz
+plumtouch-0.2.0-1-any.pkg.tar.xz
+# the driver stack (also in each release, built from aurora-silicon/alarm-aurora):
+libfprint-aurora-*.pkg.tar.xz  fprintd-aurora-*.pkg.tar.xz  aurora-sep-*.pkg.tar.xz
+aurora-xart-*.pkg.tar.xz  aurora-touchid-rearm-*.pkg.tar.xz  aurora-sep-host-state-*.pkg.tar.xz
 ```
+
+Install the six driver-stack packages together, before `plumtouch`:
+`sudo pacman -U libfprint-aurora-* fprintd-aurora-* aurora-*` (answer `y` to
+replace Arch's `libfprint`/`fprintd`).
 
 ## 1. Verify what you downloaded (no install yet)
 
@@ -70,7 +95,7 @@ touched the Secure Enclave at this point.
 ## 6. Install the safety userspace, then enrol (first SEP write — deliberate)
 
 ```sh
-sudo pacman -U plumtouch-0.1.0-1-any.pkg.tar.*
+sudo pacman -U plumtouch-0.2.0-1-any.pkg.tar.*
 sudo plumtouch-setup        # loads apple_sep (xart_guard=1), enrols 1 finger, MONITORED
 ```
 
@@ -103,11 +128,19 @@ before you rely on Linux Touch ID day to day.
 ## Rolling back
 
 ```sh
+# optional: remove fingerprints from the enclave first (monitored), one per finger
+sudo plumtouch-enroll --remove right-index-finger
+sudo waytouch lock disable             # if WayTouch is installed
+sudo pacman -R waytouch                # idem
 sudo plumtouch-pam --disable           # unwire PAM
-sudo pacman -R plumtouch               # remove userspace
+sudo pacman -R plumtouch aurora-sep aurora-xart aurora-touchid-rearm aurora-sep-host-state
+sudo pacman -S libfprint fprintd       # back to Arch's own (replaces the aurora ones)
 sudo pacman -R linux-asahi-sep         # remove the kernel
 sudo grub-mkconfig -o /boot/grub/grub.cfg
 ```
+
+The PAM files edited by the installer's quick fallback have a `*.bak-<date>`
+copy next to them if you want them exactly as before.
 
 `linux-asahi` was never removed, so you keep booting as before. Never restore an
 old gigalocker image over the partition — see
@@ -121,7 +154,7 @@ dependencies and handles upgrades.
 
 ```sh
 mkdir -p ~/pacman/touchid && cd ~/pacman/touchid
-cp /path/to/linux-asahi-sep-*.pkg.tar.* /path/to/plumtouch-*.pkg.tar.* .
+cp /path/to/release/*.pkg.tar.* .      # kernel, plumtouch, aurora stack, waytouch
 repo-add touchid.db.tar.zst *.pkg.tar.*
 ```
 
@@ -133,5 +166,5 @@ SigLevel = Optional TrustAll
 Server = file:///home/YOUR_USER/pacman/touchid
 ```
 
-Then `sudo pacman -Sy && sudo pacman -S linux-asahi-sep plumtouch`. A turnkey
+Then `sudo pacman -Sy && sudo pacman -S linux-asahi-sep plumtouch waytouch`. A turnkey
 helper (`~/touchid-pacman-repo.sh`) sets this up from your downloaded packages.

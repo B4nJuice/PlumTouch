@@ -9,7 +9,7 @@
 # from aurora-silicon/alarm-aurora; see the repo README for how to get them.
 
 pkgname=plumtouch
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc="Monitored Touch ID setup and PAM glue for the Apple M1 (J313), with read-only xART verification"
 arch=('any')

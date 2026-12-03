@@ -3,6 +3,8 @@ name: tests
 # still apply cleanly on their pinned base. No kernel compile here.
 on:
   pull_request:
+  push:
+    branches: [main]
   workflow_dispatch:
 
 jobs:
@@ -16,6 +18,51 @@ jobs:
         run: |
           cd tests
           python3 test_guard.py
+      - name: Run the gigalocker diff tests (record identity vs slot moves)
+        run: |
+          cd tests
+          python3 test_gl_diff.py
+      - name: Byte-compile every Python tool
+        run: python3 -m py_compile tools/*.py userspace/*.py tests/*.py
+
+  shell-lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install shellcheck
+        run: sudo apt-get update && sudo apt-get install -y shellcheck
+      - name: Syntax + shellcheck (installer, userspace, CI scripts)
+        run: |
+          for f in install.sh ci/build-aurora.sh userspace/plumtouch-setup \
+                   userspace/plumtouch-enroll userspace/plumtouch-pam; do
+            head -1 "$f" | grep -q bash && bash -n "$f" || sh -n "$f"
+          done
+          shellcheck -S warning install.sh ci/build-aurora.sh userspace/plumtouch-setup \
+                     userspace/plumtouch-enroll userspace/plumtouch-pam
+
+  installer-dry-run:
+    # The installer's argument parsing, machine check and plan output, run on a
+    # non-Mac runner: it must refuse to touch anything and explain why.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: --help and refusal on non-J313 hardware
+        run: |
+          bash install.sh --help
+          if bash install.sh --dry-run; then echo "should have refused"; exit 1; fi
+          # phase A (normal kernel): installs the kernel, mentions the reboot
+          bash install.sh --dry-run --force | tee a.txt
+          grep -q 'pacman -U --needed linux-asahi-sep' a.txt
+          grep -q 'Phase A done' a.txt
+          # phase B, full: driver stack, enrolment, PAM, then WayTouch
+          PLUMTOUCH_TEST_PHASE=B bash install.sh --dry-run --force | tee b.txt
+          grep -q 'plumtouch-setup' b.txt
+          grep -q 'plumtouch-pam --enable' b.txt
+          grep -q 'Step 4/4 — WayTouch' b.txt
+          # phase B, --minimal: same, without WayTouch
+          PLUMTOUCH_TEST_PHASE=B bash install.sh --dry-run --force --minimal | tee m.txt
+          grep -q 'WayTouch skipped' m.txt
+          ! grep -q 'Step 4/4 — WayTouch:' m.txt
 
   patches-apply:
     runs-on: ubuntu-latest
