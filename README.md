@@ -1,115 +1,191 @@
-# PlumTouch — Touch ID on Linux for the Apple M1 MacBook Air (J313)
+# PlumTouch — Touch ID on Linux for the Apple M1 MacBook Air
 
-> ⚠️ **Status: prepared, not yet compiled or run by the author.** The kernel
-> patches are verified to *apply* and the safety logic is verified by tests,
-> but no package here has been built or loaded on hardware. The CI compiles the
-> kernel; treat the first green `build-packages` run — and your own testing — as
-> the real validation. Read [`docs/DECISION-AND-RUNBOOK.md`](docs/DECISION-AND-RUNBOOK.md)
-> before installing anything.
+**Use the built-in Touch ID fingerprint sensor of the 2020 M1 MacBook Air (J313)
+under Asahi Linux / Arch Linux ARM** — for `sudo`, login, polkit and (with
+[WayTouch](https://github.com/B4nJuice/WayTouch)) the Wayland lock screen —
+while keeping macOS's own Touch ID and keychain intact.
 
-## What this is
+[![tests](https://github.com/B4nJuice/PlumTouch/actions/workflows/test.yml/badge.svg)](https://github.com/B4nJuice/PlumTouch/actions/workflows/test.yml)
+[![license: GPL-2.0](https://img.shields.io/badge/license-GPL--2.0-blue.svg)](LICENSE)
+![platform: MacBook Air M1 (J313)](https://img.shields.io/badge/hardware-MacBook%20Air%20M1%20(J313)-lightgrey)
 
-A reproducible way to build and try the built-in Touch ID sensor under Linux on
-the 2020 M1 MacBook Air (J313 / T8103, sepOS 13.5), as a **separate** kernel
-package that coexists with your stock `linux-asahi`, plus a userspace layer that
-makes every change to macOS-shared storage **explicit and verifiable**.
+## Status: working on real hardware ✅
 
-It does **not** replace your kernel, auto-load anything, enrol anything, or
-touch the Secure Enclave on its own. Each of those is a deliberate, separate
-step you take.
+Installed and used daily on a MacBook Air M1 (J313, sepOS 13.5, Arch Linux ARM,
+GRUB, Hyprland):
 
-## Hardware & scope
+| Checked on the machine | Result |
+| --- | --- |
+| `linux-asahi-sep` boots next to the stock kernel, `apple_sep` loads | ✅ |
+| Monitored enrolment (`plumtouch-setup`): read-only before/after diff of the macOS-shared storage | ✅ |
+| `sudo`, login and polkit with a finger; Ctrl-C or 10 s → password | ✅ |
+| hyprlock unlocks with a finger (WayTouch), password still works | ✅ |
+| **Back in macOS: Touch ID, keychain and FileVault still work** | ✅ |
+| Daily matching with the guard on (`xart_guard=1`) | ✅ no fail-closed blocking seen |
 
-- **Target:** MacBook Air M1, model J313 / SoC T8103, Asahi stub sepOS 13.5.
-- **Base kernel:** AsahiLinux `asahi-7.2.15-2` (commit `6ba0637`).
-- Other M1 machines (J316, …) cold-boot the SEP the same way but are untested
-  here. M2+ (warm-attach SEP) is out of scope.
+Continuously checked by CI on every change: the guard safety model (26 tests),
+the gigalocker diff logic (9 tests), the kernel patches applying on their pinned
+base, shell/Python lint, and an installer dry-run of every path. The kernel, the
+`plumtouch` package and the six aurora driver-stack packages are compiled by CI
+on an arm64 runner for each release.
 
-## How it works (short version)
+New in 0.2.0 and so far verified only in CI and in dry-run on the machine (the
+same steps were done by hand there): the one-command installer, and
+`plumtouch-enroll --remove`.
 
-The fingerprint sensor ("Mesa", on SPI2) is paired to the Secure Enclave with a
-factory key; Linux only ever receives a yes/no from the SEP. The SEP has no
-storage of its own: it keeps anti-replay state in a **gigalocker** file inside
-the `iBootSystemContainer` APFS partition — storage **shared with macOS,
-recoveryOS and FileVault**. Fresh-ness is anchored in the M1's Secure Storage
-Component, so **restoring an old image cannot roll state back** (never try).
+## Install
 
-On a cold-boot SEP (every M1), creating Linux's keybag and matching a finger
-make the enclave **rewrite records that predate Linux**. The `xart_guard`
-protects macOS's records; see the trade-off below. For the full mechanism read
-[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+One command, on the MacBook Air, from your normal Asahi kernel:
 
-## The one real decision: the guard level
+```sh
+curl -fLO https://github.com/B4nJuice/PlumTouch/releases/latest/download/plumtouch-install.sh
+bash plumtouch-install.sh            # PlumTouch + WayTouch (recommended)
+bash plumtouch-install.sh --minimal  # PlumTouch only, no WayTouch
+```
+
+(While the repository is private, use `gh release download -R B4nJuice/PlumTouch
+-p plumtouch-install.sh` instead of `curl`: the installer then downloads the
+packages with `gh` too.)
+
+It works in **two phases with one reboot**, and you just run it again after the
+reboot:
+
+1. **Phase A — on your current kernel.** Installs the `linux-asahi-sep` kernel
+   **next to** `linux-asahi` and adds a GRUB entry. Your usual kernel stays the
+   default; nothing touches the Secure Enclave. Reboot and pick
+   `linux-asahi-sep` in the GRUB menu.
+2. **Phase B — on the Touch ID kernel.** Installs the driver stack
+   (`libfprint-aurora`, `fprintd-aurora`, `aurora-sep`, …) and `plumtouch`,
+   runs the **monitored enrolment** (you type `I CONSENT`, then touch the
+   sensor), enables Touch ID for `sudo`/login with the password as fallback,
+   and — unless `--minimal` — installs **WayTouch**.
+
+| | `bash plumtouch-install.sh` (default) | `--minimal` |
+| --- | --- | --- |
+| Kernel + SEP driver + fprintd stack | ✅ | ✅ |
+| Monitored enrol, `plumtouch-enroll` for more fingers | ✅ | ✅ |
+| Touch ID for `sudo`, login, polkit (password kept) | ✅ | ✅ |
+| Lock screen (hyprlock, swaylock, gtklock, waylock) | ✅ via WayTouch | hyprlock only, via `plumtouch-pam` |
+| **"Touch ID" window** to list, test, add and remove fingers | ✅ | — (CLI only) |
+| polkit agent for Hyprland if missing, quick password fallback on the locker | ✅ | — |
+
+Options: `--from DIR` (offline, packages already downloaded), `--version vX.Y.Z`,
+`--no-enroll`, `--yes`, `--dry-run` (show the plan, change nothing). Manual
+step-by-step install, other bootloaders and **rollback**:
+[`docs/INSTALL.md`](docs/INSTALL.md).
+
+## Everyday use
+
+```sh
+sudo -k; sudo true                          # touch the sensor (Ctrl-C = password)
+sudo plumtouch-enroll left-index-finger     # add a finger (monitored)
+sudo plumtouch-enroll --remove left-index-finger
+fprintd-list "$USER"                        # what is enrolled
+sudo plumtouch-pam --enable | --disable     # Touch ID for sudo/login on or off
+```
+
+With WayTouch, all of this is also in the **Touch ID** window (`waytouch manage`).
+
+## How it works
+
+The sensor ("Mesa", on SPI2) is paired to the **Secure Enclave (SEP)** with a
+factory key: Linux never sees a fingerprint, only a yes/no from the SEP.
+Fingerprint templates stay inside the enclave.
+
+The SEP has no storage of its own: it keeps its anti-replay state in a
+**gigalocker** file in the `iBootSystemContainer` APFS partition — storage
+**shared with macOS, recoveryOS and FileVault**. Freshness is anchored in the
+M1's Secure Storage Component, so **an old image can never be restored** (do
+not try). On a cold-boot SEP (every M1), creating Linux's keybag and matching a
+finger make the enclave rewrite records there.
+
+PlumTouch makes those writes safe and visible:
+
+- **`xart_guard=1`** (kernel, default): the driver refuses to rewrite or delete
+  any record that predates Linux, except the single backed-up rewrite needed to
+  create Linux's keybag. A refused write fails closed — macOS is never touched.
+- **Monitored enrolment** (`plumtouch-setup`, `plumtouch-enroll`): image the
+  gigalocker **read-only** before and after, then diff it **record by record**
+  and print `OK`, `REVIEW` or `STOP`. Nothing here writes to the partition.
+- **Measured, not guessed:** booting macOS and using its Touch ID showed that
+  macOS itself rewrites the same classes of record
+  ([`docs/ORACLE-FINDINGS.md`](docs/ORACLE-FINDINGS.md)), and Linux boots under a
+  different volume-group identity than macOS on this machine.
+
+Full mechanism: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) · guard levels and
+the trade-off: [`docs/DECISION-AND-RUNBOOK.md`](docs/DECISION-AND-RUNBOOK.md) ·
+risks: [`docs/RISKS.md`](docs/RISKS.md).
 
 | `xart_guard` | macOS records | Linux Touch ID |
 | --- | --- | --- |
-| **0** | not protected by the guard | most reliable day to day |
-| **1** (default) | protected; one backed-up setup rewrite allowed | setup works; a match may fail closed |
-| **2** | roots also protected | will likely block after setup |
+| 0 | not protected by the guard | most reliable day to day |
+| **1** (default) | protected; one backed-up setup rewrite allowed | works (verified daily on J313) |
+| 2 | shared roots also protected | will likely block after setup |
 
-A refused write **fails closed**: macOS is never modified, but Touch ID may stop
-until reboot. On this exact machine the closest real case (aurora #2765) blocked
-at level 1. You start protected and can drop to 0 in one command. Full detail:
-[`docs/DECISION-AND-RUNBOOK.md`](docs/DECISION-AND-RUNBOOK.md).
+## What gets installed
 
-## Layout
+| Package | From | Role |
+| --- | --- | --- |
+| `linux-asahi-sep` | this repo, `kernel/` | AsahiLinux 7.2.15 + the `apple_sep` driver (module, not auto-loaded at install) |
+| `libfprint-aurora`, `fprintd-aurora` | [aurora-silicon/alarm-aurora](https://github.com/aurora-silicon/alarm-aurora) (pinned) | fingerprint library with the SEP driver, fprintd with durable delete + password fallback |
+| `aurora-sep`, `aurora-xart`, `aurora-touchid-rearm`, `aurora-sep-host-state` | same | driver loading and calibration, xART inspection, lockout re-arm, power-cut repair |
+| `plumtouch` | this repo, `userspace/` | `plumtouch-setup`, `plumtouch-enroll`, `plumtouch-pam`, read-only gigalocker tools |
+| `waytouch` (default) | [WayTouch](https://github.com/B4nJuice/WayTouch) | lock screen + the Touch ID window |
+
+The aurora packages are built by CI from aurora's own, unmodified PKGBUILDs at a
+pinned commit (`ci/build-aurora.sh`) — no fork, their provenance and licences
+stay theirs.
+
+## Repository layout
 
 ```
-kernel/      PKGBUILD for linux-asahi-sep + the 5 patches + config fragment + modprobe.d
-userspace/   PKGBUILD for `plumtouch`: monitored setup + enrol, PAM glue, read-only tools
-tools/       independent read-only APFS/gigalocker inspectors (gl_snapshot, gl_diff, apfs_gl_locate)
-tests/       standalone safety model of the guard (26 tests, no SEP, no disk)
-patches/     provenance of the kernel patches
-docs/        decision & runbook, architecture, oracle findings, risks, building
-.github/     CI: run the tests, verify the patches apply, build the packages
+install.sh   the installer (released as plumtouch-install.sh)
+kernel/      PKGBUILD for linux-asahi-sep + patches + config fragment + modprobe.d
+userspace/   PKGBUILD for plumtouch: monitored setup/enrol/remove, PAM glue, read-only tools
+ci/          build-aurora.sh (pinned aurora driver stack) and its build dependencies
+tools/       read-only APFS/gigalocker inspectors (gl_snapshot, gl_diff, apfs_gl_locate)
+tests/       guard safety model (26 tests) + gigalocker diff tests (9), no SEP, no disk
+docs/        install, decision & runbook, architecture, oracle findings, risks, building
+.github/     CI: tests + lint + installer dry-run on each change; arm64 package builds; releases
 ```
 
-## Quick start
+## Hardware & scope
 
-1. Read `docs/DECISION-AND-RUNBOOK.md`. Decide your guard level and whether you
-   accept the trade-off.
-2. Build the packages (locally or via the `build-packages` CI). See
-   `docs/BUILDING.md`. You also need the aurora userspace stack
-   (libfprint with the `aurora` driver, fprintd, `aurora-sep`) from
-   [`aurora-silicon/alarm-aurora`](https://github.com/aurora-silicon/alarm-aurora).
-3. Install `linux-asahi-sep` alongside your current kernel; keep the old entry.
-4. Boot it. Nothing has touched the SEP yet.
-5. Run `sudo plumtouch-setup` — it images the gigalocker, asks for consent,
-   enrols, re-images, and shows exactly what changed. Add more fingers later with
-   `sudo plumtouch-enroll <finger>` (same monitoring).
-6. If the diff is clean, `sudo plumtouch-pam --enable` (password kept as
-   fallback). Boot macOS once and confirm its Touch ID, keychain and FileVault.
+- **Supported:** MacBook Air M1 2020 — J313 / T8103, Asahi stub sepOS 13.5,
+  Arch Linux ARM with `linux-asahi` and GRUB.
+- Other M1 machines (J274 Mac mini, J293 MacBook Pro 13") cold-boot the SEP the
+  same way but need their own device tree and are untested. M2 and later
+  (warm-attach SEP) are out of scope.
+- Fedora Asahi Remix: not packaged here (pacman/PKGBUILD only).
 
-Exact, machine-specific commands (GRUB, rollback) are in
-[`docs/INSTALL.md`](docs/INSTALL.md). For Touch ID at the **Wayland lock screen**,
-add **[WayTouch](https://github.com/B4nJuice/WayTouch)** — a thin display layer
-that wires your locker's PAM and defers all enrolment back to PlumTouch.
+## FAQ
 
-## Safety model
+**Does it break Touch ID in macOS?** Not in our testing: after enrolling and
+using Touch ID in Linux, macOS Touch ID, keychain and FileVault kept working.
+The guard exists so that, if the enclave ever tried to touch a macOS record, the
+write would be refused rather than done.
 
-- Kernel SEP code is paid4j's tested patch set, **unmodified**. The extra
-  "hardened level 1" safety lives in userspace, where it can be read and tested.
-- `plumtouch-setup` never writes to the partition; it diffs read-only images.
-- The guard logic is modelled and tested in `tests/` (run by CI): a foreign
-  macOS record fails closed, exactly one backed-up setup rewrite is allowed, a
-  crash mid-write loses nothing.
-- Hard rule: **never restore a gigalocker image** over the partition.
+**Can I go back?** Yes: `sudo plumtouch-pam --disable`, remove the packages,
+boot `linux-asahi`. Fingerprints live in the enclave; remove them first with
+`plumtouch-enroll --remove`. See [Rolling back](docs/INSTALL.md#rolling-back).
 
-## Related
+**Why not a USB fingerprint reader?** That works too (plain libfprint) and needs
+none of this. PlumTouch is for the sensor already built into the keyboard.
 
-- **[WayTouch](https://github.com/B4nJuice/WayTouch)** — Touch ID at the Wayland
-  lock screen (hyprlock, swaylock, …), built on PlumTouch. It is display-only:
-  enrolment is delegated back here to `plumtouch-setup` / `plumtouch-enroll`.
+## Contributing
+
+Issues and pull requests welcome — see [`CONTRIBUTING.md`](CONTRIBUTING.md) and
+[`SECURITY.md`](SECURITY.md). Reports from other M1 machines are especially useful.
 
 ## Credits & license
 
-- SEP driver and xART guard: **aurora-silicon** (`aurora-silicon/linux`,
-  `aurora-sep-userspace`).
-- J313 port, SPI2/Mesa DTS, T8103 guard patch: **paid4j**
+- SEP driver, xART guard and the aurora userspace stack: **aurora-silicon**
+  (`aurora-silicon/linux`, `aurora-sep-userspace`, `alarm-aurora`).
+- J313 port, SPI2/Mesa device tree, T8103 guard patch: **paid4j**
   (`paid4j/touchid-asahi-m1`).
 - Base kernel: **Asahi Linux**.
-- This repository (packaging, monitoring tools, safety model, docs): GPL-2.0-only,
-  matching the kernel and driver it builds on. See `patches/README.md` for
-  per-patch provenance.
+- This repository (packaging, installer, monitoring tools, safety model, docs):
+  GPL-2.0-only, like the kernel and driver it builds on. Per-patch provenance in
+  [`patches/README.md`](patches/README.md).
 
 **No warranty.** This touches storage shared with macOS. You accept the risk.
