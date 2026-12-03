@@ -28,6 +28,17 @@ for t in gl_snapshot.py gl_diff.py apfs_gl_locate.py; do
 done
 mkdir -p "$STATE"
 
+# A previous aborted run (e.g. the sensor was not yet ready) can leave pre.json
+# or post.json behind; gl_snapshot.py opens them with mode "x" and refuses to
+# overwrite. Rotate any stragglers aside so a re-run starts clean. The
+# timestamped .img files are kept untouched as evidence.
+for _f in pre.json post.json; do
+  if [ -e "$STATE/$_f" ]; then
+    mv -f "$STATE/$_f" "$STATE/${_f%.json}.$(date +%Y%m%d-%H%M%S).stale.json"
+    echo "note: set aside a stale $_f from an earlier run"
+  fi
+done
+
 image() {  # $1 = label -> echoes the image path
   img="$STATE/gl-$1-$(date +%Y%m%d-%H%M%S).img"
   dd if="$PART" of="$img" bs=4M status=none
