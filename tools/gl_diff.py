@@ -15,13 +15,19 @@ Per slot (same index in both manifests):
     CORRUPTED     valid -> malformed
     MALFORMED-CHANGED / REPAIRED   for slots that were malformed before
 Per record identity (kind, uuid), across slots: moved / vanished / appeared,
-and revision ROLLBACK (newest revision went down: never expected).
+and revision ROLLBACK (newest revision went down: never expected). This
+identity view is authoritative. The SEP repacks the gigalocker on every write,
+so a record often moves to a new slot; that makes its old slot read DELETED and
+whatever lands in that slot read REPLACED, even though nothing was lost. A
+move-explained slot change is NOT a danger -- a real loss shows up here as a
+record that VANISHED (present before, gone after) or a ROLLBACK.
 
 Any change to a record that was valid in BEFORE is flagged "!! PRE-EXISTING".
 Exit status: 0 = nothing pre-existing changed, 1 = a pre-existing record
-changed (expected on M1 for the shared SKS kind-4 record and the roots, but
-review it), 2 = danger (rollback, corruption, replaced/deleted record,
-extent moved, invalid input).
+changed (expected on M1: enrolling repacks the slots and bumps revisions on the
+SKS keybag/catacomb records and the roots -- review it), 2 = danger (a record
+VANISHED or was corrupted, a revision ROLLBACK, slot geometry or .gl extents
+moved, invalid input).
 """
 import argparse
 import json
@@ -127,6 +133,19 @@ def diff(ma, mb):
                 out["identities"].append(dict(
                     id=k, change="changed", detail=", ".join(notes),
                     danger=b["revision"] < a["revision"]))
+    # The SEP repacks the gigalocker on every write, so a record can move to a
+    # new slot. That makes its old slot read DELETED and whatever lands there
+    # read REPLACED -- the shadow of a move, not a loss. Clear those slot-level
+    # dangers when the displaced record's identity still exists in AFTER; a
+    # genuine loss or rollback is still flagged by the identity view above
+    # (VANISHED / ROLLBACK), which is what drives the danger status.
+    for s in out["slots"]:
+        if s["cls"] in ("DELETED", "REPLACED"):
+            old = ident(ma["slots"][s["index"]])
+            if old in nb:
+                s["danger"] = False
+                s["moved"] = True
+                s["detail"] += f"  (record {old} moved to slot {nb[old]['index']}, not lost)"
     out["max_revision"] = [ma["summary"]["max_revision"], mb["summary"]["max_revision"]]
     pre = any(s["pre_existing"] for s in out["slots"])
     danger = (any(s["danger"] for s in out["slots"]) or
