@@ -1,4 +1,6 @@
-# PlumTouch — Touch ID on Linux for the Apple M1 MacBook Air
+# PlumTouch — Touch ID for Asahi Linux on the M1 MacBook Air
+
+Use the built-in Touch ID fingerprint sensor on Asahi Linux (Arch Linux ARM) for sudo, login, polkit and the lock screen.
 
 **Use the built-in Touch ID fingerprint sensor of the 2020 M1 MacBook Air (J313)
 under Asahi Linux / Arch Linux ARM** — for `sudo`, login, polkit and (with
@@ -170,6 +172,19 @@ docs/        install, decision & runbook, architecture, oracle findings, risks, 
 
 ## FAQ
 
+**Does Touch ID work on Asahi Linux?** Not in official Asahi Linux, where Touch
+ID support is still listed as TBA. Yes on the M1 MacBook Air (J313) with
+PlumTouch, which packages the aurora-silicon Secure Enclave driver and paid4j's
+J313 port: `sudo`, login and polkit by finger, and the lock screen with
+[WayTouch](https://github.com/B4nJuice/WayTouch).
+
+**Does it work on Fedora Asahi Remix?** Not packaged here: pacman / PKGBUILD
+(Arch Linux ARM) only.
+
+**Which Macs are supported?** The MacBook Air M1 2020 (J313 / T8103). Other M1
+machines (J274 Mac mini, J293 MacBook Pro 13") need their own device tree and
+are untested; M2 and later are out of scope. See [Hardware & scope](#hardware--scope).
+
 **Does it break Touch ID in macOS?** Not in our testing: after enrolling and
 using Touch ID in Linux, macOS Touch ID, keychain and FileVault kept working.
 The guard exists so that, if the enclave ever tried to touch a macOS record, the
@@ -181,6 +196,17 @@ boot `linux-asahi`. Fingerprints live in the enclave; remove them first with
 
 **Why not a USB fingerprint reader?** That works too (plain libfprint) and needs
 none of this. PlumTouch is for the sensor already built into the keyboard.
+
+## Related projects
+
+- **[WayTouch](https://github.com/B4nJuice/WayTouch)** — Touch ID for the Wayland
+  lock screen and a GTK4 window to manage fingerprints, built on PlumTouch.
+- **[paid4j/touchid-asahi-m1](https://github.com/paid4j/touchid-asahi-m1)** —
+  the J313 (M1 MacBook Air) port of the SEP driver and its Touch ID patches.
+- **[aurora-silicon/linux](https://github.com/aurora-silicon/linux)** — the
+  Secure Enclave (SEP) driver and xART guard.
+- **[aurora-silicon/alarm-aurora](https://github.com/aurora-silicon/alarm-aurora)** —
+  Arch Linux ARM packages for the aurora Touch ID userspace stack.
 
 ## Contributing
 
