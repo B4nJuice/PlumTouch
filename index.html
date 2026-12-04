@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PlumTouch — Touch ID for Asahi Linux on the M1 MacBook Air</title>
+<meta name="description" content="Use the built-in Touch ID fingerprint sensor on Asahi Linux (Arch Linux ARM) on the Apple M1 MacBook Air for sudo, login, polkit and the lock screen, while keeping macOS Touch ID intact. One-command installer.">
+<link rel="canonical" href="https://b4njuice.github.io/PlumTouch/">
+<!-- google-site-verification et msvalidate.01 à ajouter ici -->
+<meta property="og:type" content="website">
+<meta property="og:title" content="PlumTouch — Touch ID for Asahi Linux on the M1 MacBook Air">
+<meta property="og:description" content="Touch ID for sudo, login, polkit and the lock screen on Asahi Linux (Arch Linux ARM), M1 MacBook Air. macOS Touch ID kept intact.">
+<meta property="og:url" content="https://b4njuice.github.io/PlumTouch/">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:title" content="PlumTouch — Touch ID for Asahi Linux on the M1 MacBook Air">
+<meta name="twitter:description" content="Touch ID for sudo, login, polkit and the lock screen on Asahi Linux (Arch Linux ARM), M1 MacBook Air. macOS Touch ID kept intact.">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "SoftwareSourceCode",
+  "name": "PlumTouch",
+  "description": "Touch ID fingerprint sensor on Linux for the Apple M1 MacBook Air (Asahi Linux / Arch Linux ARM): Secure Enclave driver kernel, fprintd stack, monitored enrolment that keeps macOS Touch ID safe, sudo/login/polkit via PAM. One-command installer.",
+  "codeRepository": "https://github.com/B4nJuice/PlumTouch",
+  "url": "https://b4njuice.github.io/PlumTouch/",
+  "license": "https://spdx.org/licenses/GPL-2.0-only.html",
+  "programmingLanguage": ["Shell", "Python", "C"],
+  "operatingSystem": "Linux",
+  "author": {"@type": "Person", "name": "B4nJuice", "url": "https://github.com/B4nJuice"}
+}
+</script>
+<style>
+  :root { color-scheme: light dark; --fg:#1d1d1f; --bg:#fff; --mute:#555; --line:#ddd; --accent:#0a5bd3; }
+  @media (prefers-color-scheme: dark) { :root { --fg:#eee; --bg:#151515; --mute:#aaa; --line:#333; --accent:#6ea8ff; } }
+  body { font: 17px/1.6 system-ui, sans-serif; color: var(--fg); background: var(--bg); max-width: 46rem; margin: 0 auto; padding: 2rem 1.25rem 4rem; }
+  h1 { font-size: 1.9rem; line-height: 1.25; margin-bottom: .5rem; }
+  h2 { margin-top: 2.5rem; border-bottom: 1px solid var(--line); padding-bottom: .3rem; }
+  a { color: var(--accent); }
+  code, pre { font-family: ui-monospace, monospace; font-size: .9em; }
+  pre { background: color-mix(in srgb, var(--fg) 7%, transparent); padding: .8rem 1rem; overflow-x: auto; border-radius: 6px; }
+  table { border-collapse: collapse; width: 100%; }
+  td, th { border: 1px solid var(--line); padding: .4rem .6rem; text-align: left; vertical-align: top; }
+  .lead { font-size: 1.1rem; color: var(--mute); }
+  .warn { border-left: 4px solid #d97706; padding: .5rem 1rem; background: color-mix(in srgb, #d97706 10%, transparent); }
+  dt { font-weight: 600; margin-top: 1rem; }
+  dd { margin-left: 0; }
+</style>
+</head>
+<body>
+<header>
+  <h1>PlumTouch — Touch ID for Asahi Linux on the M1 MacBook Air</h1>
+  <p class="lead">Use the built-in Touch ID fingerprint sensor on Asahi Linux (Arch Linux ARM) for sudo, login, polkit and the lock screen, while keeping macOS's own Touch ID and keychain intact.</p>
+  <p><a href="https://github.com/B4nJuice/PlumTouch">Source code on GitHub</a> · <a href="https://github.com/B4nJuice/PlumTouch/releases/latest">Latest release</a> · <a href="https://b4njuice.github.io/WayTouch/">WayTouch (lock screen)</a> · GPL-2.0</p>
+</header>
+
+<main>
+<h2>Status: working on real hardware</h2>
+<p>Installed and used daily on a MacBook Air M1 (J313, sepOS 13.5, Arch Linux ARM, GRUB, Hyprland):</p>
+<table>
+  <tr><th>Checked on the machine</th><th>Result</th></tr>
+  <tr><td><code>linux-asahi-sep</code> boots next to the stock kernel, <code>apple_sep</code> loads</td><td>✅</td></tr>
+  <tr><td>Monitored enrolment (<code>plumtouch-setup</code>): read-only before/after diff of the macOS-shared storage</td><td>✅</td></tr>
+  <tr><td><code>sudo</code>, login and polkit with a finger; Ctrl-C or 10 s → password</td><td>✅</td></tr>
+  <tr><td>hyprlock unlocks with a finger (WayTouch), password still works</td><td>✅</td></tr>
+  <tr><td>Back in macOS: Touch ID, keychain and FileVault still work</td><td>✅</td></tr>
+  <tr><td>Daily matching with the guard on (<code>xart_guard=1</code>)</td><td>✅ no fail-closed blocking seen</td></tr>
+</table>
+<p>New in 0.2.0 and so far verified only in CI and in dry-run on the machine: the one-command installer, and <code>plumtouch-enroll --remove</code>.</p>
+
+<h2>Supported hardware</h2>
+<ul>
+  <li><strong>Supported:</strong> MacBook Air M1 2020 — J313 / T8103, Asahi stub sepOS 13.5, Arch Linux ARM with <code>linux-asahi</code> and GRUB.</li>
+  <li>Other M1 machines (J274 Mac mini, J293 MacBook Pro 13") need their own device tree and are untested. M2 and later are out of scope.</li>
+  <li>Fedora Asahi Remix: not packaged (pacman / PKGBUILD only).</li>
+</ul>
+
+<h2>Install</h2>
+<p>On the MacBook Air, from your normal Asahi kernel:</p>
+<pre>curl -fLO https://github.com/B4nJuice/PlumTouch/releases/latest/download/plumtouch-install.sh
+bash plumtouch-install.sh            # PlumTouch + WayTouch
+bash plumtouch-install.sh --minimal  # PlumTouch only</pre>
+<p>Two phases with one reboot: phase A installs the <code>linux-asahi-sep</code> kernel <em>next to</em> <code>linux-asahi</code> and adds a GRUB entry; phase B, on that kernel, installs the driver stack, runs the monitored enrolment and enables Touch ID for sudo/login with the password as fallback. <code>--dry-run</code> shows the plan and changes nothing. Manual install and rollback: <a href="https://github.com/B4nJuice/PlumTouch/blob/main/docs/INSTALL.md">docs/INSTALL.md</a>.</p>
+
+<h2>Risks — read before installing</h2>
+<div class="warn">
+  <p><strong>No warranty.</strong> This touches Secure Enclave storage shared with macOS. You accept the risk.</p>
+  <ul>
+    <li>Enrolment rewrites xART records in storage macOS also uses. The kernel guard (<code>xart_guard=1</code>, default) refuses to rewrite macOS's records; a refused write fails closed (Touch ID stops until reboot, macOS data untouched).</li>
+    <li>Never restore an old image of the partition: anti-replay will reject it and can desync the enclave.</li>
+    <li>Run setup on AC power; keep <code>linux-asahi</code> as the fallback boot entry.</li>
+  </ul>
+  <p>Ranked risks and mitigations: <a href="https://github.com/B4nJuice/PlumTouch/blob/main/docs/RISKS.md">docs/RISKS.md</a> · guard levels and the trade-off: <a href="https://github.com/B4nJuice/PlumTouch/blob/main/docs/DECISION-AND-RUNBOOK.md">decision &amp; runbook</a>.</p>
+</div>
+
+<h2>FAQ</h2>
+<dl>
+  <dt>Does Touch ID work on Asahi Linux?</dt>
+  <dd>Not in official Asahi Linux, where Touch ID support is still listed as TBA. Yes on the M1 MacBook Air (J313) with PlumTouch: sudo, login and polkit by finger, and the lock screen with WayTouch.</dd>
+  <dt>Does it work on Fedora Asahi Remix?</dt>
+  <dd>Not packaged: pacman / PKGBUILD (Arch Linux ARM) only.</dd>
+  <dt>Which Macs are supported?</dt>
+  <dd>The MacBook Air M1 2020 (J313 / T8103). Other M1 machines are untested; M2 and later are out of scope.</dd>
+  <dt>Does it break Touch ID in macOS?</dt>
+  <dd>Not in our testing: after enrolling and using Touch ID in Linux, macOS Touch ID, keychain and FileVault kept working.</dd>
+  <dt>Can I go back?</dt>
+  <dd>Yes: remove fingers with <code>plumtouch-enroll --remove</code>, <code>sudo plumtouch-pam --disable</code>, remove the packages, boot <code>linux-asahi</code>.</dd>
+  <dt>Why not a USB fingerprint reader?</dt>
+  <dd>That works too (plain libfprint) and needs none of this. PlumTouch is for the sensor already built into the keyboard.</dd>
+</dl>
+
+<h2>Related projects</h2>
+<ul>
+  <li><a href="https://github.com/B4nJuice/WayTouch">WayTouch</a> — Touch ID for the Wayland lock screen and a GTK4 fingerprint window.</li>
+  <li><a href="https://github.com/paid4j/touchid-asahi-m1">paid4j/touchid-asahi-m1</a> — J313 port of the SEP driver.</li>
+  <li><a href="https://github.com/aurora-silicon/linux">aurora-silicon/linux</a> — Secure Enclave driver and xART guard.</li>
+  <li><a href="https://github.com/aurora-silicon/alarm-aurora">aurora-silicon/alarm-aurora</a> — Arch Linux ARM packages for the aurora stack.</li>
+</ul>
+</main>
+
+<footer><p><a href="https://github.com/B4nJuice/PlumTouch">github.com/B4nJuice/PlumTouch</a> · GPL-2.0-only</p></footer>
+</body>
+</html>

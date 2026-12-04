@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://b4njuice.github.io/PlumTouch/sitemap.xml
