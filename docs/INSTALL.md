@@ -33,6 +33,13 @@ PAM, then WayTouch unless `--minimal`). It verifies `SHA256SUMS`, refuses to run
 on anything but a J313, asks before every step, and `--dry-run` prints the plan
 without changing anything. `--from DIR` installs from packages you already have.
 
+Every release asset carries a signed build provenance (Sigstore), proving it was
+built by this repository's CI. To check one before running it:
+
+```sh
+gh attestation verify plumtouch-install.sh --repo B4nJuice/PlumTouch
+```
+
 The rest of this page is the same thing **by hand**, step by step.
 
 ## Manual install
